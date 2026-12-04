@@ -24,6 +24,11 @@ MODEL = os.environ.get("MODEL", "deepseek-flash")
 BASE_URL = os.environ.get(
     "OPENAI_BASE_URL", "https://opencode.ai/inference/go/openai/v1"
 )
+# 前置思考:每条用户消息先做一轮理解、追问判断、回复形式选择,再作答。
+# 它是**拿 token 换回答质量**的开关 —— 默认开;设 PRETHINK=0 可关掉省成本。
+PRETHINK = os.environ.get("PRETHINK", "1").strip().lower() not in (
+    "0", "false", "off", "no", "否"
+)
 # 模型支持的上下文窗口大小
 MAX_CONTEXT_TOKENS = int(os.environ.get("MAX_CONTEXT_TOKENS", "128000"))
 # 自动压缩阈值大小百分比

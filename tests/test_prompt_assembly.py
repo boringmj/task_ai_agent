@@ -211,3 +211,34 @@ def test_every_subagent_gets_the_same_guide(model):
         contents = [m["content"] for m in tasks.get(tid).messages
                     if m.get("role") == "system"]
         assert _guide() in contents, f"{tid} 的提示词里没有那份指南"
+
+
+def test_only_the_main_agent_gets_the_prethink_note(model, monkeypatch):
+    """前置思考的「结果怎么读」只给主 agent —— 子 agent 面对的是任务描述。
+
+    子 agent 的歧义处理是另一条路(`suspend` 交回主 agent),不该把面向用户的
+    「把前置思考结果当作用户请求」塞进它的提示词。
+    """
+    from agent import cli, loop
+
+    monkeypatch.setattr(loop, "PRETHINK", True)
+    main = "\n".join(m["content"] for m in cli._system_messages())
+    assert "你收到的用户消息可能是程序生成的" in main
+    assert "用户原始输入" in main
+
+    sub = "\n".join(m["content"] for m in _sub_system(model, []))
+    assert "你收到的用户消息可能是程序生成的" not in sub
+
+
+def test_prethink_can_be_switched_off(model, monkeypatch):
+    """PRETHINK=0 时主提示词里不再有「前置思考结果」的读法说明。
+
+    它是**拿 token 换回答质量**的开关,不是硬编码:关掉后 role prompt 仍然完整。
+    """
+    from agent import cli, loop
+
+    monkeypatch.setattr(loop, "PRETHINK", False)
+    main = "\n".join(m["content"] for m in cli._system_messages())
+
+    assert "你收到的用户消息可能是程序生成的" not in main
+    assert "单轮的步数上限" in main, "关掉前置思考不该影响角色提示词的其他部分"

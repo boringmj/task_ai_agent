@@ -5,9 +5,10 @@ from .core import (
     AUTO_COMPACT_RATIO,
     MAX_STEPS,
     MODEL,
+    PRETHINK,
     client,
 )
-from .llm import stream_model, context_ratio, begin_turn, session_headers
+from .llm import stream_model, context_ratio, begin_turn, session_headers, prethink
 from .tools.media import inject_pending_images
 from .tools.net import reset_turn_searches
 from .tools.registry import TOOLS, dispatch, dispatch_interruptibly, is_long_running
@@ -238,7 +239,28 @@ def run(user_input: str | None, messages: list[dict], max_steps: int | None = No
     if user_input is not None:
         # None = 这一轮不是用户发起的(见 run_pending),别凭空塞一条空的用户消息 ——
         # 那会让模型以为用户说了句空话。
-        messages.append({"role": "user", "content": user_input})
+        content = user_input
+        # **前置思考只给主 agent,而且只在用户发起时。** 子 agent 拿到的是主 agent 写好的
+        # 任务描述,它的歧义处理是 suspend;自动唤醒那一轮没有用户输入,也不该重做一遍。
+        if PRETHINK and not ctx.current().is_sub:
+            structured = prethink(user_input, messages)
+            if structured:
+                # 用系统前缀标记:它是程序转换出来的用户输入,不是用户亲手打的字。
+                # 重放时会渲染成「系统 >」,免得看起来像用户自己说了这么一大段。
+                content = session_tag() + " " + structured
+                try:
+                    ctx.out().print("(前置思考)", style="dim", markup=False)
+                    ctx.out().print(structured, style="dim", markup=False,
+                                    highlight=False, soft_wrap=True)
+                except Exception:  # noqa: BLE001 - 打不出来不该影响对话
+                    pass
+            else:
+                try:
+                    ctx.out().print("! 前置思考失败,按原始输入继续。",
+                                    style="yellow", markup=False)
+                except Exception:  # noqa: BLE001
+                    pass
+        messages.append({"role": "user", "content": content})
         _persist(messages[-1])
 
     auto_compressed = False
@@ -347,5 +369,9 @@ def load_system_prompt() -> str:
     from .session import current_session_id
     # 临时区**按会话分**(见 core.scratch_scope):多会话可以共用一个工作区,而任务号
     # 是每个进程各自从 t1 数起的 —— 只按任务号分的话两个会话会撞在同一个目录上。
-    return prompts.load("system", max_steps=MAX_STEPS,
+    text = prompts.load("system", max_steps=MAX_STEPS,
                         scratch=scratch_scope(current_session_id(), "main"))
+    if PRETHINK:
+        # 单独成文件,开关只影响这一段的去留;关掉时 system.md 保持原样。
+        text += "\n\n" + prompts.load("prethink")
+    return text

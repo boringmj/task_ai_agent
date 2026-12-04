@@ -205,6 +205,7 @@ sessions/               会话数据:对话历史 + 每会话一块虚拟机磁�
 | --- | --- | --- |
 | `DEEPSEEK_API_KEY` | 必填 | API key |
 | `MODEL` | `deepseek-flash` | 模型名 |
+| `PRETHINK` | `1` | 前置独立思考:每条用户消息先由一次独立请求转成结构化分析,替换原始输入交给主 agent;设 `0` 关闭(省一次请求,回答质量可能下降) |
 | `MAX_CONTEXT_TOKENS` | `128000` | 模型上下文上限,自动压缩按它的比例算 |
 | `AUTO_COMPACT_RATIO` | `0.9` | 用到多少就自动压一次 |
 | `MAX_STEPS` | `50` | 主 agent 单轮步数上限 |

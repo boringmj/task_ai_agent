@@ -43,6 +43,9 @@ os.environ["AGENT_SESSIONS_DIR"] = str(_TMP / "sessions")
 os.environ["AGENT_WORKSPACE"] = "workspace"
 os.environ["DEEPSEEK_API_KEY"] = "sk-fake-tests-never-used"
 os.environ["MODEL"] = "fake"
+# **测试默认不发起前置思考的第二次请求** —— 否则每个走 loop.run 的用例都会真的打一次
+# 模型。要测前置思考的用例自己把 PRETHINK 打开,并把 llm.client 换成假客户端。
+os.environ["PRETHINK"] = "0"
 os.environ["SUBAGENT_MAX_STEPS"] = "20"      # 测试里的脚本都很短,步数上限调小更早暴露问题
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))

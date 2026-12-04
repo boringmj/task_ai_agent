@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import os
+
 from rich.markdown import Markdown
 
-from . import ctx
+from . import ctx, prompts
 from .core import (
     MODEL,
     MAX_CONTEXT_TOKENS,
@@ -11,6 +13,14 @@ from .core import (
 from .tools.registry import TOOLS
 
 # ---------------- 核心循环 ----------------
+
+# 前置思考是一次**独立请求**:它不参与主会话,只把用户输入转成结构化结果。
+# 下面四个是它的预算/范围,和主循环无关;改它们不影响普通对话。
+PRETHINK_TIMEOUT = float(os.environ.get("PRETHINK_TIMEOUT", "60"))
+PRETHINK_MAX_TOKENS = int(os.environ.get("PRETHINK_MAX_TOKENS", "1200"))
+PRETHINK_CONTEXT_MESSAGES = int(os.environ.get("PRETHINK_CONTEXT_MESSAGES", "12"))
+PRETHINK_CONTEXT_CHARS = int(os.environ.get("PRETHINK_CONTEXT_CHARS", "1500"))
+PRETHINK_INPUT_CHARS = int(os.environ.get("PRETHINK_INPUT_CHARS", "12000"))
 
 # 用量**记在当前 agent 的上下文里**(见 ctx.py),不再是进程级的一份 ——
 # 否则子 agent 和主 agent 的账会混在一起,连"该压谁的上下文"都判不出来。
@@ -134,6 +144,60 @@ def session_headers() -> dict[str, str]:
     sid = session.current_session_id()
     c = ctx.current()
     return {"x-opencode-session": f"{sid}-{c.task_id}" if c.is_sub and c.task_id else sid}
+
+
+def _prethink_transcript(messages: list[dict]) -> str:
+    """给前置思考器看的一小段最近对话。
+
+    **不能把整段主会话原样塞进去**:主会话里有系统提示词、工具结果、图片,全发一遍
+    等于让前置思考也付一次全价上下文。它只需要理解「刚才在聊什么」,所以只取最近的
+    用户/助手消息,并逐条截断。
+    """
+    recent = [m for m in messages if m.get("role") in ("user", "assistant")]
+    if PRETHINK_CONTEXT_MESSAGES > 0:
+        recent = recent[-PRETHINK_CONTEXT_MESSAGES:]
+    lines = []
+    for m in recent:
+        text = (m.get("content") or "").strip()
+        if not text:
+            continue
+        if len(text) > PRETHINK_CONTEXT_CHARS:
+            text = text[:PRETHINK_CONTEXT_CHARS] + "…(已截断)"
+        who = "用户" if m.get("role") == "user" else "助手"
+        lines.append(f"{who}: {text}")
+    return "\n\n".join(lines) if lines else "(没有更早的对话)"
+
+
+def prethink(user_input: str, messages: list[dict]) -> str:
+    """独立的前置思考调用:把用户输入转成结构化结果。
+
+    **它不参与主会话**:不传 tools、不写 messages、不落盘;结果由调用方替换用户原始
+    输入,主 agent 只看到结构化结果。失败返回空串,调用方回退到原始输入 —— 前置思考
+    失败不能挡住对话。
+    """
+    transcript = _prethink_transcript(messages)
+    raw = user_input
+    if len(raw) > PRETHINK_INPUT_CHARS:
+        raw = raw[:PRETHINK_INPUT_CHARS] + "\n\n(输入过长,以上是截断后的部分)"
+    try:
+        resp = client.chat.completions.create(
+            model=MODEL,
+            messages=[
+                {"role": "system", "content": prompts.load("prethink_instruction")},
+                {"role": "user", "content": prompts.load(
+                    "prethink_input", transcript=transcript, user_input=raw)},
+            ],
+            max_tokens=PRETHINK_MAX_TOKENS,
+            timeout=PRETHINK_TIMEOUT,
+            extra_headers=session_headers(),
+        )
+        _record_usage(getattr(resp, "usage", None))
+        text = (resp.choices[0].message.content or "").strip()
+    except Exception:  # noqa: BLE001 - 前置思考失败不能挡住主会话
+        return ""
+    if text and not text.lstrip().startswith("# 前置思考结果"):
+        text = "# 前置思考结果\n\n" + text
+    return text
 
 
 def stream_model(messages: list[dict]) -> tuple[str, list[dict], str]:
