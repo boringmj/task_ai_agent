@@ -242,3 +242,77 @@ def test_prethink_can_be_switched_off(model, monkeypatch):
 
     assert "你收到的用户消息可能是程序生成的" not in main
     assert "单轮的步数上限" in main, "关掉前置思考不该影响角色提示词的其他部分"
+
+
+def test_clearing_memory_at_runtime_takes_effect_on_the_next_turn(model, workspace):
+    """用户手工清掉 `.agent/memory.md` 后,下一轮请求里不能还带着旧记忆。
+
+    `/new` 只清对话、保留开头的 system 消息;而长期记忆是在**启动时**拼进 system 的
+    —— 只清磁盘文件的话,那份启动快照还留在内存里(实测:用户清完记忆,`/new` 之后
+    agent 仍然记得旧约定)。所以每轮开跑前要把记忆这一条同步成磁盘现状。
+    """
+    from agent import cli
+    from agent.commands import Context, dispatch
+
+    memory = workspace / ".agent" / "memory.md"
+    memory.parent.mkdir(exist_ok=True)
+    memory.write_text("用户约定:每次回答都以「喵」结尾。", encoding="utf-8")
+
+    messages = cli._system_messages()
+    assert any("喵" in m["content"] for m in messages if m["role"] == "system")
+
+    # 模拟用户在会话中途手工清掉记忆,然后 /new
+    memory.write_text("# 长期记忆\n", encoding="utf-8")
+    dispatch("/new", Context(messages=messages))
+    assert any("喵" in str(m.get("content", "")) for m in messages), \
+        "前提:/new 本来就会保留启动时的 system 快照(这正是要修的那一步)"
+
+    model.reply("好。")
+    cli._run_turn(messages, "你好")
+
+    assert not any("喵" in str(m.get("content", "")) for m in messages), \
+        "对话历史里还留着已经清掉的旧记忆"
+    assert not any("喵" in str(m.get("content", "")) for m in model.seen[-1]), \
+        "下一轮请求里还带着已经清掉的旧记忆"
+
+
+def test_memory_sync_changes_it_only_when_the_file_changed(workspace):
+    """只动记忆这一条,而且文件没变时**连换都不换**。
+
+    "每轮都重建整个 system 块"这种写法也能跑,但会顺手把提示词、技能清单一起重算,
+    将来那些东西里只要有一个带时间戳/随机顺序,前缀缓存就会莫名其妙地掉。
+    """
+    from agent import cli
+
+    memory = workspace / ".agent" / "memory.md"
+    memory.parent.mkdir(exist_ok=True)
+    memory.write_text("用户偏好:先给结论。", encoding="utf-8")
+
+    messages = cli._system_messages()
+    old = messages[-1]
+    cli._sync_memory(messages)
+    assert messages[-1] is old, "文件没变,却把记忆那条换掉了"
+
+    memory.write_text("用户偏好:先给证据。", encoding="utf-8")
+    cli._sync_memory(messages)
+    assert "先给证据" in messages[-1]["content"]
+    assert "先给结论" not in messages[-1]["content"]
+
+
+def test_memory_created_mid_session_goes_before_the_conversation(workspace):
+    """会话中途才写下的记忆,下一轮要补进开头的 system 块,而不是追加到对话末尾。"""
+    from agent import cli
+
+    messages = cli._system_messages()
+    assert not messages[-1]["content"].startswith("# 长期记忆")
+    messages.append({"role": "user", "content": "之前聊的一句"})
+
+    memory = workspace / ".agent" / "memory.md"
+    memory.parent.mkdir(exist_ok=True)
+    memory.write_text("新记下的一条", encoding="utf-8")
+    cli._sync_memory(messages)
+
+    assert messages[-1]["content"] == "之前聊的一句", "记忆被追加到对话末尾了"
+    assert any("新记下的一条" in m["content"] for m in messages[:-1]), \
+        "新记忆没进开头的 system 块"
+

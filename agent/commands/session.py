@@ -15,6 +15,8 @@ from ..tools.vm import VM_AUTOSTART
 /reset           丢掉对话历史,重新开始。
 /new             同上(旧名,等价)。
                 只清对话:工作区文件、长期记忆、虚拟机磁盘都不动。
+                长期记忆**每轮开跑前都会重新读一遍** —— 你手工清掉/改过
+                .agent/memory.md 的话,下一轮就按新的来。
                 虚拟机里跑着的东西不会被停掉。
                 子 agent 会一并停掉(作废,不再通报)—— 但它的对话和产出不删,
                 在 sessions/<会话>/tasks/ 下,想翻还翻得到。
@@ -23,7 +25,7 @@ from ..tools.vm import VM_AUTOSTART
     aliases=("/new",),
 )
 def cmd_reset(ctx: Context) -> str:
-    """清空会话:只留下开头的 system 消息(提示词与长期记忆),并删掉磁盘上的存档。"""
+    """清空会话:只留下开头的 system 消息(下一轮开始前记忆会按磁盘刷新),并删掉存档。"""
     # 延迟导入,避免 commands ↔ session / loop 之间成环
     from .. import tasks
     from ..session import clear_session, current_session_id

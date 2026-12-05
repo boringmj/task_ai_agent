@@ -498,6 +498,47 @@ def _system_messages() -> list[dict]:
     return messages
 
 
+# 长期记忆那条 system 消息的标题(来自 prompts/memory_injection.md)。
+# 用它认出"记忆是哪一条",好在每轮开始前刷新。
+_MEMORY_HEADING = "# 长期记忆"
+
+
+def _memory_message() -> dict | None:
+    """按磁盘上的记忆现场渲染一条 system 消息;没有记忆就返回 None。"""
+    memory = memory_text().strip()
+    if not memory:
+        return None
+    return {"role": "system", "content": prompts.load("memory_injection", memory=memory)}
+
+
+def _sync_memory(messages: list[dict]) -> None:
+    """把长期记忆那条 system 消息同步成磁盘上的最新内容(原地改)。
+
+    **为什么每轮都要对一次**:记忆是唯一会在会话中途被用户手工改动的"说明书" ——
+    提示词和技能清单都在项目根里,agent 碰不到;而 `.agent/memory.md` 用户随时会去清。
+    `_system_messages()` 只在启动时调一次,`/new` 又只清对话、保留开头的 system,
+    于是清掉记忆之后,模型下一句仍然看得见启动时那份旧快照(实测踩到)。
+    每轮开跑前对一遍:改过就换、清空就删、新写就补。
+
+    只动这一条,其余 system 一个字不碰;内容没变时连对象都不换 ——
+    前缀缓存按内容算,不受影响。
+    """
+    kept = 0
+    while kept < len(messages) and messages[kept].get("role") == "system":
+        kept += 1
+    fresh = _memory_message()
+    for i in range(kept):
+        content = messages[i].get("content")
+        if isinstance(content, str) and content.startswith(_MEMORY_HEADING):
+            if fresh is None:
+                del messages[i]
+            elif content != fresh["content"]:
+                messages[i] = fresh
+            return
+    if fresh is not None:
+        messages.insert(kept, fresh)
+
+
 def _abort_turn(messages: list[dict],
                 note: str = "\n[已取消 —— 上面已经发生的都留着]") -> None:
     """给「被打断/出错的一轮」收尾:**不回滚,只补合法性**。
@@ -532,6 +573,9 @@ def _run_turn(messages: list[dict], text: str | None) -> None:
     于是用户看着 agent 自己干活、想把它停下来,结果整个程序退了(实测报障)。
     两条路走同一个函数,就不会再出现"一条保护了、另一条忘了"。
     """
+    # 记忆可能刚被用户手工改过(清空/重写)—— 每轮开跑前先对齐磁盘。
+    # 放在这里而不是 loop 里:主 agent 的两条入口(用户输入、后台叫醒)都经过它。
+    _sync_memory(messages)
     try:
         reply = run(text, messages)
     except KeyboardInterrupt:
@@ -673,6 +717,10 @@ def _session_loop() -> None:
                 # 同时认识"会话"和"VM"两边;命令层只声明事实,不去 import VM 模块。
                 if "session_reset" in cmd_ctx.events:
                     cmd_result += session_reset_hint()
+                    # `/new` 只清对话、保留开头的 system 消息 —— 记忆那条要当场按磁盘
+                    # 重读一次,否则用户刚清空的记忆还留在快照里(下一轮 `_run_turn`
+                    # 也会兜底,但这里先对齐,命令返回后立刻看 messages 也是干净的)。
+                    _sync_memory(messages)
                 if cmd_result:
                     # 用终端默认亮度,别加 dim —— dim 是留给背景信息的(Docker/VM 状态、
                     # 工作区路径那些)。命令结果是用户主动敲的、正要读的内容,/help 一次
@@ -688,6 +736,8 @@ def _session_loop() -> None:
                     # 切完会话,把新会话的历史按原样重放一遍 —— 只说一句"已切到 X",
                     # 用户看不到里面聊过什么。和启动时的重放共用同一套渲染,长得一样。
                     _replay_history(messages, source="刚切到的会话")
+                    # 换会话也可能换到另一份磁盘现状 —— 记忆那条同样对一次
+                    _sync_memory(messages)
                     # 切过来的这段历史里已经通报过的,别再喊一遍(和启动时同一个理由:
                     # delivered 只活在内存里,而任务属于某个会话,换个会话就该重新对一遍)
                     loop.reconcile_announced(messages)
