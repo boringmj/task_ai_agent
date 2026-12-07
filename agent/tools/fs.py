@@ -752,10 +752,11 @@ def _move_one(source: str, destination: str, overwrite: bool) -> str:
     if dest.is_dir() and dest != src:
         dest = dest / src.name
 
-    # 源或目标都不能是 agent 的系统目录(.trash/.git/.agent/clones),否则能挪走
-    # 回收站、版本库、记忆,把整个 agent 搞致残 —— move_file 之前漏了这个检查。
+    # 源或目标都不能是 agent 的系统目录(.git/.agent),否则能挪走版本库或记忆,
+    # 把整个 agent 搞致残 —— move_file 之前漏了这个检查。
+    # clones/ 和 .trash/ 不在保护之列:那是内容,该能正常整理(2026-12-08 用户决定)。
     if is_system_dir(src) or is_system_dir(dest):
-        raise PermissionError("不允许移动或重命名 agent 的系统目录(.trash/.git/.agent/clones)。")
+        raise PermissionError("不允许移动或重命名 agent 的系统目录(.git/.agent)。")
 
     if src == dest:
         return f"错误:源路径和目标路径相同({src}),无需移动"

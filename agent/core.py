@@ -239,8 +239,11 @@ CLONES_DIR = ROOT / "clones"
 # agent 赖以运作、绝不能删/挪的目录。比"只在递归时检查"严格 —— 任何时候都不许碰。
 # 放在这里(而不是 trash 工具里)是因为 fs 的 move_file 和 trash 的删除类工具都要用,
 # 让工具之间互相 import 会成环(core 谁都不依赖,是唯一安全的公共落点)。
+# 2026-12-08 用户决定:**clones/ 和 .trash/ 不保护** —— 前者是克隆进来的内容,
+# 后者清空/还原本来就走专用工具;把普通内容也挡死,agent 连整理都做不了。
+# `.env` 同理只挡读/编辑,不挡删/移(用户明确不要)。
 # STATE_DIR 在 safe_path 之外,列进来是纵深防御。
-PROTECTED_DIRS = (ROOT, TRASH_DIR, GIT_DIR, MEMORY_FILE.parent, CLONES_DIR, STATE_DIR)
+PROTECTED_DIRS = (ROOT, GIT_DIR, MEMORY_FILE.parent, STATE_DIR)
 
 
 def is_system_dir(path: Path) -> bool:

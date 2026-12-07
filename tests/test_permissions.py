@@ -141,15 +141,17 @@ def test_the_key_is_not_allowed_to_write_outside_its_scope():
 
 
 def test_is_system_dir_keeps_the_agents_own_house_out_of_reach():
-    """工作区的根、回收站、git、长期记忆、clones —— 任何时候都不许碰。
+    """工作区的根、git、长期记忆受保护;clones/ 和 .trash/ 是内容,不保护(2026-12-08 用户决定)。
 
     注意不能用 is_relative_to(ROOT) 来判:那样工作区里每个普通文件都会被误挡。
     """
     assert core.is_system_dir(core.ROOT)
-    assert core.is_system_dir(core.TRASH_DIR / "a.txt")
     assert core.is_system_dir(core.GIT_DIR / "config")
     assert core.is_system_dir(core.MEMORY_FILE)
-    assert core.is_system_dir(core.CLONES_DIR / "repo" / "x")
+    assert not core.is_system_dir(core.CLONES_DIR / "repo" / "x"), \
+        "clones/ 是克隆进来的内容,里面的文件该能正常删除/移动"
+    assert not core.is_system_dir(core.TRASH_DIR / "a.txt"), \
+        ".trash/ 移出了保护名单;清空/还原仍走专用工具"
     assert not core.is_system_dir(helpers.WS / "notes.md"), "普通文件不是系统目录"
     assert not core.is_system_dir(core.ROOT / ".trashx"), "名字像不算数"
 

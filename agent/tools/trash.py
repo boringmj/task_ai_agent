@@ -45,7 +45,7 @@ def _delete_one(path: str) -> str:
     # 这里之前是漏的。
     if is_system_dir(target):
         raise PermissionError(
-            f"{target} 在 agent 的系统目录(.trash/.git/.agent/clones)内,不允许删除。"
+            f"{target} 在 agent 的系统目录(.git/.agent)内,不允许删除。"
         )
 
     # 软删除:移进回收站而不是真删,给用户留后悔的余地
@@ -125,7 +125,7 @@ def _trash_dest(name: str) -> Path:
     touches=(("path", "delete"),),
     description="删除工作区里的一个目录,实际是移入 .trash/ 回收站而非物理删除。"
                 "目录必须是空的才能直接删;非空目录要带 recursive=true 显式确认,表示同意连带删除里面的所有内容。"
-                "工作区根目录以及 .trash/.git/.agent 这些系统目录一律拒绝,防止 agent 自毁。"
+                "工作区根目录以及 .git/.agent 这些系统目录一律拒绝,防止 agent 自毁。"
                 "删除是破坏性操作:调用前必须先取得用户明确同意。只删单个文件请用 delete_file。",
     parameters={
                 "type": "object",
@@ -146,7 +146,8 @@ def delete_dir(path: str, recursive: bool = False) -> str:
     """删除工作区里的一个目录(软删除,移入 .trash/)。
 
     目录必须为空,才能直接删;非空目录需要 recursive=true 显式确认。
-    工作区本身、agent 的系统目录(.trash/.git/.agent)一律拒绝,防止自毁。
+    工作区本身、agent 的系统目录(.git/.agent)一律拒绝,防止自毁。
+    clones/ 和 .trash/ 不在此列 —— 那是内容(2026-12-08 用户决定)。
     """
     target = safe_path(path, "delete")
     if not target.exists():
@@ -159,7 +160,7 @@ def delete_dir(path: str, recursive: bool = False) -> str:
     if resolved == ROOT:
         raise PermissionError("不允许删除工作区根目录")
     if is_system_dir(resolved):
-        raise PermissionError(f"{target} 是 agent 的系统目录(.trash/.git/.agent/clones),不允许删除。")
+        raise PermissionError(f"{target} 是 agent 的系统目录(.git/.agent),不允许删除。")
 
     if not recursive:
         if any(target.iterdir()):
