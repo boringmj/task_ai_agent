@@ -42,7 +42,7 @@
 | **成本可见** | `/tokens` 看上下文 / 本轮 / 本会话三段用量与缓存命中;子 agent 的账单独记 |
 | **能改文件** | 行区间读取、行级编辑、写作前有体积护栏、删除进回收站可还原 |
 | **能看屏幕** | 截图、点击、键入、拖拽(直接作用于真实桌面,默认最克制的一类) |
-| **联网** | 网页抓取、搜索(博查 / Tavily / DuckDuckGo)、下载、git |
+| **联网** | 网页阅读模式抓取(自动去掉导航/广告,转结构化 Markdown)、原样抓取、搜索(博查 / Tavily / DuckDuckGo)、下载、git |
 
 ## 快速开始
 
@@ -97,7 +97,7 @@ agent/                  agent 本体(包)
   tasks.py              子 agent:派活、挂起、验收、用量累加
   skills.py             技能发现与三级加载
   prompts.py            提示词装载(变量替换不做 str.format)
-  tools/                50 个工具,一个领域一个文件
+  tools/                51 个工具,一个领域一个文件
   commands/             终端指令(/tokens、/subtasks …)
 prompts/                所有写给模型的文本,一个用途一个 .md
 skills/                 技能(一个目录一份 SKILL.md)
@@ -141,7 +141,7 @@ sessions/               会话数据:对话历史 + 每会话一块虚拟机磁�
 改的。所以写范围要划开、几个并排的活不许重叠,重叠直接拒。删除**单独**一个开关(删掉的
 东西改不回来,不该跟「写」共用权限)。范围之外它改不了:容器挂载与路径检查一起兜住。
 
-## 工具(50 个)
+## 工具(51 个)
 
 `主+子` = 两种角色都能调;`仅主` = 只有主 agent 有(危险的、管终端的、管子 agent 的)。
 
@@ -152,7 +152,7 @@ sessions/               会话数据:对话历史 + 每会话一块虚拟机磁�
 | **虚拟机** (10) | `vm_start` `vm_status` `vm_run` `vm_push` `vm_pull` `vm_fetch` `vm_tcp` `vm_tunnel` `vm_tunnel_stop` `vm_ssh_login` |
 | **子 agent** (5) | `dispatch_task` `task_status` `finish_task` `resume_task`(仅主)、`suspend`(仅子) |
 | **回收站** (4) | `delete_file` `delete_dir` `restore_file` `purge_trash`(仅主) |
-| **联网** (3) | `fetch_url` `web_search` `download` |
+| **联网** (4) | `fetch_url`(阅读模式)`fetch_text`(原样)`web_search` `download` |
 | **记忆** (2) | `remember` `read_memory`(仅主) |
 | **桌面** (8) | `click` `type_text` `press_keys` `drag` `scroll` `move_mouse` `clear_marker` `read_clipboard`(全部仅主) |
 | **图片与屏幕** (2) | `img`、`screen`(仅主) |
@@ -211,6 +211,8 @@ sessions/               会话数据:对话历史 + 每会话一块虚拟机磁�
 | `MAX_STEPS` | `50` | 主 agent 单轮步数上限 |
 | `AGENT_WORKSPACE` | `workspace` | 工作区目录,必须是项目内的子目录(多实例各自跑不同工作区时设它) |
 | `SEARCH_PROVIDER` / `SEARCH_API_KEY` | 无 | `bocha` / `tavily` / `duckduckgo`;不配则 `web_search` 直接报错,其余功能不受影响 |
+| `FETCH_READER_CHARS` | `40000` | `fetch_url`(阅读模式)返回正文的字符上限,超出截断并注明 |
+| `MAX_FETCH_CHARS` | `200000` | `fetch_text`(原样抓取)的文本上限;比旧版的 3MB 小得多,避免一次撑爆上下文 |
 | `DOCKER_IMAGE` | `python:3.11-slim` | 容器镜像 |
 | `DOCKER_CMD_TIMEOUT` | `180` | 容器里一条命令的默认时限(秒);也能在调用里传 `timeout` 临时放宽 |
 | `DOCKER_MAX_TIMEOUT` | `1800` | 单条命令允许的最大时限(秒) |
