@@ -188,6 +188,34 @@ def test_ops_command_on_an_empty_log(monkeypatch):
     assert "ops.jsonl" in out
 
 
+def test_reset_draws_a_line_but_keeps_the_ledger(monkeypatch):
+    """`/new` 之后默认视图是空的,但旧账还在(/ops all)—— 证据不该被重置抹掉。"""
+    monkeypatch.setattr("agent.session.current_session_id", lambda: "reset-ledger")
+    monkeypatch.setattr("agent.commands.ops.current_session_id", lambda: "reset-ledger")
+
+    with use(AgentCtx(role="main")):
+        registry.dispatch("write_file",
+                          json.dumps({"path": "before_reset.md", "content": "x"}))
+
+    out = dispatch_command("/reset", Context(messages=[]))
+    assert "已重置" in out
+
+    view = dispatch_command("/ops", Context(messages=[]))
+    assert "before_reset.md" not in view, "重置后默认视图不该还挂着旧账"
+    assert "自上次重置以来" in view
+
+    # 重置后的新账照常记,而且默认视图里只有它
+    with use(AgentCtx(role="main")):
+        registry.dispatch("write_file",
+                          json.dumps({"path": "after_reset.md", "content": "y"}))
+    view2 = dispatch_command("/ops", Context(messages=[]))
+    assert "after_reset.md" in view2 and "before_reset.md" not in view2
+
+    full = dispatch_command("/ops all", Context(messages=[]))
+    assert "before_reset.md" in full, "旧账必须还在 —— /ops all 翻得到"
+    assert "会话重置" in full, "分界线本身也要留在账上"
+
+
 def test_ops_is_hidden_from_the_model():
     """/ops 是用户私有的 —— 给模型看的指令清单里**不许**出现它。"""
     from agent.commands import system_message

@@ -57,6 +57,14 @@ def cmd_ops(c: Context) -> str:
         frag = args
 
     entries = ops.read_entries(sid)
+    show_all = args.lower() == "all"
+    # 默认只看最近一次「会话重置」之后的账。账本本身不删 —— /ops all 是完整历史。
+    cut = 0
+    if not show_all:
+        for i, e in enumerate(entries):
+            if e.get("event") == "reset":
+                cut = i + 1
+        entries = entries[cut:]
     total = len(entries)
     if frag:
         entries = [e for e in entries
@@ -64,13 +72,20 @@ def cmd_ops(c: Context) -> str:
 
     if not entries:
         scope = f"(含「{frag}」的)" if frag else ""
-        return (f"本会话还没有 AI 动文件的记录{scope}。\n"
-                f"日志位置:{ops.ops_file(sid)}")
+        when = "自上次重置以来" if cut else "本会话"
+        tip = "重置前的旧账用 /ops all 查。" if cut else ""
+        return f"{when}还没有 AI 动文件的记录{scope}。\n{tip}日志位置:{ops.ops_file(sid)}"
 
     shown = entries if limit == 0 else entries[-limit:]
-    lines = [f"共 {total} 条,显示最近 {len(shown)} 条(时间正序)。"
-             f"日志位置:{ops.ops_file(sid)}", ""]
+    when = "自上次重置以来共" if cut and not show_all else "共"
+    head_line = f"{when} {total} 条,显示最近 {len(shown)} 条(时间正序)。"
+    if cut and not show_all:
+        head_line += "更早的用 /ops all。"
+    lines = [head_line + f"日志位置:{ops.ops_file(sid)}", ""]
     for e in shown:
+        if e.get("event") == "reset":
+            lines.append("———— 会话重置 ————")
+            continue
         head = f"{e.get('ts', '?')}  {e.get('who', '?'):<5}  {e.get('tool', '?')}"
         if not e.get("ok", True):
             head += f"  失败:{e.get('err', '')}"

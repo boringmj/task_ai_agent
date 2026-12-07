@@ -58,6 +58,12 @@ def _restore_hint(shadow, parent: str, rows: list[tuple[str, str]], heading: str
     return "\n".join(lines)
 
 
+def _reset_mark(snapshot, sid: str) -> str:
+    """最近一次「会话重置」分界的提交号;没重置过就返回空串。"""
+    r = snapshot.run_git(sid, "log", "-n", "1", "--format=%H", "--grep=^reset:")
+    return r.stdout.strip() if r is not None and r.returncode == 0 else ""
+
+
 def _view(snapshot, sid: str, shadow, ref: str) -> str:
     """一张快照的说明:它相对上一张改了什么,以及能安全照抄的恢复命令。"""
     got = snapshot.run_git(sid, "rev-list", "--parents", "-n", "1", ref)
@@ -67,13 +73,21 @@ def _view(snapshot, sid: str, shadow, ref: str) -> str:
         return f"没有叫 {ref} 的快照(git rev-list 失败):\n{(got.stderr or '').strip()[:300]}"
     parts = got.stdout.split()
     subject = snapshot.run_git(sid, "log", "-1", "--pretty=format:%s", ref).stdout.strip()
+    kind = subject.split(":", 1)[0]
+
+    if kind == "reset":
+        return (
+            f"{subject}\n\n"
+            f"这是会话重置的分界线(空提交,没有文件变化)。重置前的快照仍在,"
+            f"可用 /snap all 查看、用旧快照号恢复。\n\n" + _footer(shadow)
+        )
 
     if len(parts) < 2:
         # 根提交 = 会话开始时的整个工作区。它**不是**某一次 AI 改动,
         # 别让人误以为"AI 改了全仓库"。
         tree = snapshot.run_git(sid, "ls-tree", "-r", "--name-only", ref)
         n = len(tree.stdout.splitlines()) if tree is not None else 0
-        if subject.split(":", 1)[0] == "before":
+        if kind == "before":
             return (
                 f"{subject}\n\n"
                 f"这是本会话的第一张快照(轮前基线),收了当时工作区的 {n} 个文件。\n"
@@ -104,7 +118,6 @@ def _view(snapshot, sid: str, shadow, ref: str) -> str:
     if len(rows) > len(shown):
         body += f"\n…… 还有 {len(rows) - len(shown)} 个没列出来"
 
-    kind = subject.split(":", 1)[0]
     if kind == "after":
         out += f"本轮 AI 改过 {len(rows)} 个文件(相对轮前基线):\n{body}\n\n"
         if len(rows) <= _MAX_LIST:
@@ -135,6 +148,8 @@ def _view(snapshot, sid: str, shadow, ref: str) -> str:
     "查看工作区的每轮快照(自动拍的时点版本,可恢复;在会话目录的影子仓库里,不碰你自己的 git)",
     usage=(
         "/snap               最近 20 张快照(每轮一对:before 是 AI 动手前的基线,after 是改完的样子)\n"
+        "                    /new 之后默认只看重置之后的新快照\n"
+        "/snap all           全部快照(含 /new 之前的;最多 100 张)\n"
         "/snap diff          上次快照之后工作区又变了什么 —— 你手改的、别的进程写的,都在这儿现形\n"
         "/snap <快照号>       那张改了哪些文件;after: 的会附上**只动这些文件**的恢复命令\n"
         "恢复命令为什么不是 restore -- . :那样会把你手改的也一起抹掉,快照分不出谁是谁。"
@@ -162,16 +177,26 @@ def cmd_snap(c: Context) -> str:
     if args and _HASH.match(args):
         return _view(snapshot, sid, shadow, args)
 
-    if args:
-        return ("参数不对:/snap 看清单,/snap diff 看快照之后的变化,"
+    show_all = args == "all"
+    if args and not show_all:
+        return ("参数不对:/snap 看清单,/snap all 看全部(含重置前),/snap diff 看快照之后的变化,"
                 "/snap <快照号> 看那一张的改动(快照号从清单里抄)。")
 
-    r = snapshot.run_git(sid, "log", "-n", "20",
-                         "--pretty=format:%h  %ad  %s", "--date=format:%m-%d %H:%M")
+    # 默认从最近一次「会话重置」之后看起;快照本身不删,/snap all 仍能翻到旧的。
+    base = "" if show_all else _reset_mark(snapshot, sid)
+    rng = f"{base}..HEAD" if base else "HEAD"
+    r = snapshot.run_git(sid, "log", "-n", "100" if show_all else "20",
+                         "--pretty=format:%h  %ad  %s", "--date=format:%m-%d %H:%M", rng)
     if r is None:
         return f"本会话还没有快照。仓库位置:{shadow}(每轮结束自动拍)"
     if r.returncode != 0:
         return f"git log 失败(exit {r.returncode}):\n{(r.stderr or '').strip()}"
     if not r.stdout.strip():
+        if base:
+            return ("会话重置之后还没有新快照(重置前的旧快照还在,/snap all 可看)。\n\n"
+                    + _footer(shadow))
         return f"快照仓库是空的(工作区还没有内容,或全在排除清单里)。仓库位置:{shadow}"
-    return "最近 20 张快照(新的在上):\n" + r.stdout.strip() + "\n\n" + _footer(shadow)
+    title = "全部快照(新的在上,最多 100 张)" if show_all else "最近 20 张快照(新的在上)"
+    if base and not show_all:
+        title += ";更早的用 /snap all"
+    return title + ":\n" + r.stdout.strip() + "\n\n" + _footer(shadow)

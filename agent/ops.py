@@ -150,6 +150,24 @@ def _append(sid: str, entry: dict) -> None:
             pass
 
 
+def mark_reset(sid: str) -> None:
+    """在账上留一条「会话已重置」的分隔线。
+
+    账本**不清** —— 它是「发生过什么」的证据,`/new` 不该把证据抹掉。但 `/ops`
+    默认只显示最近一次重置之后的记录,新对话就不会一开张就看见一屏旧账;
+    `/ops all` 仍然翻得到全部。
+    """
+    _append(sid, {
+        "ts": datetime.now().isoformat(timespec="seconds"),
+        "who": "system",
+        "tool": "/reset",
+        "event": "reset",
+        "paths": [],
+        "ok": True,
+        "err": "",
+    })
+
+
 def read_entries(sid: str) -> list[dict]:
     """读回某会话的全部操作日志(时间正序)。坏行跳过 —— 一行损坏不该挡住整份账。"""
     path = ops_file(sid)

@@ -232,6 +232,29 @@ def pre_turn() -> None:
         _LOCK.release()
 
 
+def mark_reset(sid: str) -> None:
+    """在影子仓库里提交一个空的 `reset:` 分界,把新旧对话的快照隔开。
+
+    快照**不删** —— 重置后照样能用旧快照号恢复(`/snap <号>`),`/snap all` 也还
+    列得出它们;只是 `/snap` 默认从这条线之后开始显示,新对话不会一打开就撞见一屏
+    旧快照。仓库还没建时什么都不做 —— 纯聊天会话不该因为一次 /new 冒出个仓库。
+    """
+    if shutil.which("git") is None:
+        return
+    shadow = shadow_dir(sid)
+    if not (shadow / "HEAD").exists():
+        return
+    if not _LOCK.acquire(timeout=_BASE_WAIT):
+        return
+    try:
+        stamp = datetime.now().isoformat(timespec="seconds")
+        _git(shadow, "commit", "--allow-empty", "-m", f"reset: {stamp} / {sid}")
+    except Exception as exc:            # noqa: BLE001 - 分界线画不上不该影响重置
+        _note(f"重置分界快照失败:{type(exc).__name__}: {exc}")
+    finally:
+        _LOCK.release()
+
+
 def end_of_turn(force: bool = False) -> None:
     """一轮结束时调(见 loop.run 的包装),拍轮后状态(after:)。任何失败都不影响对话。
 

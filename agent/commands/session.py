@@ -14,7 +14,10 @@ from ..tools.vm import VM_AUTOSTART
     usage="""
 /reset           丢掉对话历史,重新开始。
 /new             同上(旧名,等价)。
-                只清对话:工作区文件、长期记忆、虚拟机磁盘都不动。
+                清的是**这次对话的视图**:对话、/ops 默认视图、/snap 默认视图。
+                旧操作账和旧快照**不删除**(证据和后悔药,/ops all、/snap all 仍可查),
+                只是默认不再显示。
+                工作区文件、长期记忆、虚拟机磁盘都不动。
                 长期记忆**每轮开跑前都会重新读一遍** —— 你手工清掉/改过
                 .agent/memory.md 的话,下一轮就按新的来。
                 虚拟机里跑着的东西不会被停掉。
@@ -27,7 +30,7 @@ from ..tools.vm import VM_AUTOSTART
 def cmd_reset(ctx: Context) -> str:
     """清空会话:只留下开头的 system 消息(下一轮开始前记忆会按磁盘刷新),并删掉存档。"""
     # 延迟导入,避免 commands ↔ session / loop 之间成环
-    from .. import llm, tasks
+    from .. import llm, ops, snapshot, tasks
     from ..session import clear_session, current_session_id
 
     kept = 0
@@ -36,6 +39,13 @@ def cmd_reset(ctx: Context) -> str:
     del ctx.messages[kept:]
     sid = current_session_id()
     clear_session(sid)              # 历史与标题一起清
+    # 给审计和快照各画一条「重置分界」:数据都留着(证据和后悔药不该被 /new 抹掉),
+    # 但默认视图从线后开始 —— 新对话不跟旧账、旧快照混在一起。
+    ops.mark_reset(sid)
+    try:
+        snapshot.mark_reset(sid)
+    except Exception:               # noqa: BLE001 - 分界线画不上不该影响重置
+        pass
     llm.reset_title_attempt(sid)    # 新对话可以重新生成标题
     # **子 agent 要一起收掉。** 否则它们还挂着:跑着的继续烧 token(花在一段已经不要了
     # 的对话上),干完的继续按「待办」通报进刚清空的新对话 —— 实测就是这个现象。
@@ -44,7 +54,8 @@ def cmd_reset(ctx: Context) -> str:
     # 只声明"会话被重置了"这个事实。虚拟机没跟着重置、要不要提醒用户 —— 那是 VM 那边
     # 的事,由 cli 接上(见 commands/__init__.py 里 events 的说明)。
     ctx.events.add("session_reset")
-    return "会话已重置(文件与长期记忆未动)。" + (f" {note}" if note else "")
+    return ("会话已重置(文件与长期记忆未动;旧操作账和旧快照保留,"
+            "/ops all、/snap all 仍可查)。" + (f" {note}" if note else ""))
 
 
 @command(

@@ -410,6 +410,55 @@ def test_snap_command_on_a_fresh_session(monkeypatch):
     assert "shadow.git" in out
 
 
+def test_reset_draws_a_snapshot_line_without_deleting_old_ones(model, monkeypatch):
+    """`/new` 之后默认只看新快照;旧快照不删,还能按旧号恢复。"""
+    monkeypatch.setenv("AUTO_SNAPSHOT", "1")
+    monkeypatch.setattr("agent.session.current_session_id", lambda: "reset-snap")
+    monkeypatch.setattr("agent.commands.snap.current_session_id", lambda: "reset-snap")
+    sid = "reset-snap"
+
+    model.set(
+        ("写", [model.call("write_file", path="before_reset.md", content="x")], ""),
+        ("完", [], ""),
+    )
+    with use(AgentCtx(role="main")):
+        loop.run("写", [{"role": "system", "content": "x"}])
+    old_head = snapshot.run_git(sid, "rev-parse", "--short", "HEAD").stdout.strip()
+
+    out = dispatch_command("/reset", Context(messages=[]))
+    assert "已重置" in out
+
+    view = dispatch_command("/snap", Context(messages=[]))
+    assert "重置之后还没有新快照" in view
+
+    all_view = dispatch_command("/snap all", Context(messages=[]))
+    assert "after:" in all_view and "before:" in all_view, "旧快照还在,只是默认不显示"
+
+    # 旧快照号照常能看 —— 重置不该把后悔药弄丢
+    one = dispatch_command(f"/snap {old_head}", Context(messages=[]))
+    assert "before_reset.md" in one
+
+    # 重置之后的新一轮照常拍,默认视图只显示这之后的
+    model.set(
+        ("再写", [model.call("write_file", path="after_reset.md", content="y")], ""),
+        ("完", [], ""),
+    )
+    with use(AgentCtx(role="main")):
+        loop.run("再写", [{"role": "system", "content": "x"}])
+
+    default_view = dispatch_command("/snap", Context(messages=[]))
+    assert default_view.count("after:") == 1, "默认视图只剩重置后的那一张"
+    assert dispatch_command("/snap all", Context(messages=[])).count("after:") >= 2
+
+
+def test_reset_without_snapshots_creates_no_repo(monkeypatch):
+    """纯聊天会话按一次 /new,不该为此凭空建出影子仓库。"""
+    monkeypatch.setattr("agent.session.current_session_id", lambda: "reset-empty")
+
+    assert "已重置" in dispatch_command("/reset", Context(messages=[]))
+    assert not (snapshot.shadow_dir("reset-empty") / "HEAD").exists()
+
+
 def test_snap_is_hidden_from_the_model():
     """和 /ops 同一个口径:快照是用户的后悔药,不进模型的提示词。"""
     from agent.commands import system_message
