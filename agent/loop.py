@@ -6,6 +6,7 @@ from .core import (
     MAX_STEPS,
     MODEL,
     PRETHINK,
+    PRETHINK_VERBOSE,
     client,
 )
 from .llm import stream_model, context_ratio, begin_turn, session_headers, prethink
@@ -243,17 +244,24 @@ def run(user_input: str | None, messages: list[dict], max_steps: int | None = No
         # **前置思考只给主 agent,而且只在用户发起时。** 子 agent 拿到的是主 agent 写好的
         # 任务描述,它的歧义处理是 suspend;自动唤醒那一轮没有用户输入,也不该重做一遍。
         if PRETHINK and not ctx.current().is_sub:
+            if not PRETHINK_VERBOSE:
+                # 只留一行进度提示。它打在请求**之前**,所以等待期间屏幕上不是空的。
+                try:
+                    ctx.out().print("* 前置思考中...", style="dim", markup=False)
+                except Exception:  # noqa: BLE001 - 打不出来不该影响对话
+                    pass
             structured = prethink(user_input, messages)
             if structured:
                 # 用系统前缀标记:它是程序转换出来的用户输入,不是用户亲手打的字。
                 # 重放时会渲染成「系统 >」,免得看起来像用户自己说了这么一大段。
                 content = session_tag() + " " + structured
-                try:
-                    ctx.out().print("(前置思考)", style="dim", markup=False)
-                    ctx.out().print(structured, style="dim", markup=False,
-                                    highlight=False, soft_wrap=True)
-                except Exception:  # noqa: BLE001 - 打不出来不该影响对话
-                    pass
+                if PRETHINK_VERBOSE:
+                    try:
+                        ctx.out().print("(前置思考)", style="dim", markup=False)
+                        ctx.out().print(structured, style="dim", markup=False,
+                                        highlight=False, soft_wrap=True)
+                    except Exception:  # noqa: BLE001 - 打不出来不该影响对话
+                        pass
             else:
                 try:
                     ctx.out().print("! 前置思考失败,按原始输入继续。",

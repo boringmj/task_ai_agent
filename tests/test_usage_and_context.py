@@ -241,6 +241,21 @@ def test_the_stream_is_stitched_back_into_one_call(monkeypatch, spoken):
         "不开这个就没有用量帧,账目全是 0"
 
 
+def test_reasoning_can_be_hidden_behind_a_hint(monkeypatch, spoken):
+    """折叠模式:不刷思考正文,但思考内容仍要随 assistant 消息回传(API 要求)。"""
+    monkeypatch.setattr(llm, "REASONING_VERBOSE", False)
+    (content, _calls, reasoning), _ = _stream([
+        _chunk(reasoning="这是很长的内心独白"),
+        _chunk(content="好"),
+    ], monkeypatch, spoken)
+
+    shown = spoken.getvalue()
+    assert "* 思考中..." in shown
+    assert "很长的内心独白" not in shown
+    assert content == "好"
+    assert reasoning == "这是很长的内心独白"
+
+
 def test_two_parallel_calls_do_not_get_merged_into_one(monkeypatch, spoken):
     (_content, calls, _r), _ = _stream([
         _chunk(tool_calls=[_call(0, id="c1", name="read_file", args='{"path":"a"}')]),

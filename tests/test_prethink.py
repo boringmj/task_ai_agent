@@ -100,6 +100,55 @@ def test_run_falls_back_to_raw_input_when_prethink_fails(model, monkeypatch):
     assert [m["content"] for m in messages if m["role"] == "user"] == ["你好"]
 
 
+class _Out:
+    """接住当前 agent 的输出,检查屏幕上到底打了什么。"""
+
+    def __init__(self):
+        self.lines: list[str] = []
+
+    def print(self, *args, **kwargs):
+        if args:
+            self.lines.append(str(args[0]))
+
+
+def test_quiet_prethink_shows_a_hint_instead_of_the_analysis(model, monkeypatch):
+    """折叠模式:前置思考照常跑,但屏幕上只有一行进度,不刷整段分析。"""
+    monkeypatch.setattr(loop, "PRETHINK", True)
+    monkeypatch.setattr(loop, "PRETHINK_VERBOSE", False)
+    monkeypatch.setattr(
+        loop, "prethink",
+        lambda text, messages: "# 前置思考结果\n\n## 回复建议\n\n简短回应",
+    )
+    model.reply("好")
+
+    out = _Out()
+    messages: list[dict] = [{"role": "system", "content": "x"}]
+    with use(AgentCtx(role="main", console=out)):
+        loop.run("你好", messages)
+
+    shown = "\n".join(out.lines)
+    assert "* 前置思考中..." in shown
+    assert "回复建议" not in shown, "折叠模式下不该把整段分析打到屏幕上"
+    # 但历史里必须仍是结构化结果 —— 折叠的只是显示
+    assert messages[1]["content"].startswith("[系统] # 前置思考结果")
+
+
+def test_verbose_prethink_still_prints_the_analysis(model, monkeypatch):
+    monkeypatch.setattr(loop, "PRETHINK", True)
+    monkeypatch.setattr(loop, "PRETHINK_VERBOSE", True)
+    monkeypatch.setattr(
+        loop, "prethink",
+        lambda text, messages: "# 前置思考结果\n\n## 回复建议\n\n简短回应",
+    )
+    model.reply("好")
+
+    out = _Out()
+    with use(AgentCtx(role="main", console=out)):
+        loop.run("你好", [{"role": "system", "content": "x"}])
+
+    assert "回复建议" in "\n".join(out.lines)
+
+
 def test_run_skips_prethink_for_sub_agents(model, monkeypatch):
     """子 agent 接的是主 agent 写好的任务描述,不重复做一次前置思考。"""
     called: list[str] = []

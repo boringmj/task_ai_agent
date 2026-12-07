@@ -9,6 +9,7 @@ from .core import (
     CONVERSATION_TITLE,
     MODEL,
     MAX_CONTEXT_TOKENS,
+    REASONING_VERBOSE,
     SESSION_HEADER,
     client,
 )
@@ -298,11 +299,16 @@ def stream_model(messages: list[dict]) -> tuple[str, list[dict], str]:
         if rc:
             reason_parts.append(rc)
             if not reasoning_open:
-                ctx.out().print("* 思考", style="dim", markup=False)
+                if REASONING_VERBOSE:
+                    ctx.out().print("* 思考", style="dim", markup=False)
+                else:
+                    # 只留一行提示;不换行,由 _close_reasoning 在思考结束时收尾
+                    ctx.out().print("* 思考中...", style="dim", markup=False, end="")
                 reasoning_open = True
-            # 思考文本可能含 [ ] 之类的字符,关掉 markup/highlight,原样输出
-            ctx.out().print(rc, style="dim italic", end="", markup=False,
-                          highlight=False, soft_wrap=True)
+            if REASONING_VERBOSE:
+                # 思考文本可能含 [ ] 之类的字符,关掉 markup/highlight,原样输出
+                ctx.out().print(rc, style="dim italic", end="", markup=False,
+                              highlight=False, soft_wrap=True)
         if delta.content:
             _close_reasoning()
             content_parts.append(delta.content)

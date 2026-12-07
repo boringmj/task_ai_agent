@@ -14,6 +14,8 @@ from rich.markdown import Markdown
 from . import prompts
 from .core import (
     AUTO_COMPACT_RATIO,
+    PRETHINK_VERBOSE,
+    REASONING_VERBOSE,
     ROOT,
     SCRATCH_MAX_AGE_DAYS,
     SESSION_RESUME_CHARS,
@@ -104,7 +106,11 @@ def _replay_history(history: list[dict], source: str = "上次会话") -> None:
             if session.is_system_message(m):
                 body = text[len(session.SYSTEM_TAG):].strip()
                 console.print("系统 > ", style="bold magenta", end="")
-                console.print(body, style="dim", markup=False)
+                if not PRETHINK_VERBOSE and body.startswith("# 前置思考结果"):
+                    # 折叠模式下实时就不刷全文,重放时也别把它倒回来。
+                    console.print("(前置思考)", style="dim", markup=False)
+                else:
+                    console.print(body, style="dim", markup=False)
             else:
                 console.print("你 > ", style="bold cyan", end="")
                 console.print(text, markup=False)
@@ -112,7 +118,7 @@ def _replay_history(history: list[dict], source: str = "上次会话") -> None:
 
         # ---- assistant:思考 → 工具调用 → 回答,顺序与实时一致 ----
         reasoning = (m.get("reasoning_content") or "").strip()
-        if reasoning:
+        if reasoning and REASONING_VERBOSE:
             shown, hidden = _clip(reasoning, SESSION_RESUME_CHARS)
             console.print("* 思考", style="dim", markup=False)
             console.print(shown, style="dim italic", markup=False,

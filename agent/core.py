@@ -35,11 +35,22 @@ if DEEPSEEK_TOOLS_BASE_URL.endswith("/v1"):
 # 少数第三方网关要求每个请求带一个会话标识头。默认不发送 ——
 # 这是兼容配置,不是默认行为;填头名(如 x-xxx-session)后才会带上。
 SESSION_HEADER = os.environ.get("SESSION_HEADER", "").strip()
+_FALSE = ("0", "false", "off", "no", "否")
+
+
+def _env_flag(name: str, default: str = "1") -> bool:
+    """读一个布尔开关:0/false/off/no/否 算关,其余算开。"""
+    return os.environ.get(name, default).strip().lower() not in _FALSE
+
+
 # 前置思考:每条用户消息先做一轮理解、追问判断、回复形式选择,再作答。
 # 它是**拿 token 换回答质量**的开关 —— 默认开;设 PRETHINK=0 可关掉省成本。
-PRETHINK = os.environ.get("PRETHINK", "1").strip().lower() not in (
-    "0", "false", "off", "no", "否"
-)
+PRETHINK = _env_flag("PRETHINK")
+# 展示开关,只管屏幕上刷不刷全文,**不影响功能是否运行**:
+#   1(默认)= 前置思考整段打出来、模型思考逐字流式显示
+#   0      = 只留一行「* 前置思考中...」/「* 思考中...」,正文不刷屏
+PRETHINK_VERBOSE = _env_flag("PRETHINK_VERBOSE")
+REASONING_VERBOSE = _env_flag("REASONING_VERBOSE")
 # 会话标题:DeepSeek 官方在首轮回答时**顺带生成**,不额外计费,也不用多一次请求。
 # auto(默认)= 只有对话基址是官方时才开启;第三方网关未必认这个字段,别硬发。
 # 1 强制开、0 关。标题只在本会话首轮请求上要,拿到后不再要。
