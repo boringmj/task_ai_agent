@@ -10,6 +10,8 @@ import uuid
 from datetime import datetime
 
 from ..core import (
+    PIP_CACHE_DIR,
+    PYLIBS_DIR,
     ROOT,
     clip_text,
 )
@@ -22,12 +24,18 @@ from ..skills import CONTAINER_SKILLS_DIR, SKILLS_DIR
 # ---- 容器执行(Docker 沙箱)相关 ----
 # 安全项全部硬编码在 _docker_run 里,不给 agent 配置入口。
 CONTAINER_IMAGE = os.environ.get("DOCKER_IMAGE", "python:3.11-slim")
-# 容器里 pip 的安装目标(相对工作区)。它对**所有** agent 可写,理由见 _workspace_mounts。
-PYLIBS_REL = ".pylibs/"        # 末尾的 / 是"这是目录",见 ctx.FsGrant._within
-# pip 的下载缓存。**必须放在工作区里**:容器的 /tmp 是 tmpfs,容器一销毁缓存就没了 ——
-# 一次超时之后重试只能从头下载,大包会永远卡在时限上(实测默认 PyPI 下 numpy 要 94s,
-# 而容器默认时限是 60s,重试多少次都一样)。放在工作区里,重试只补没下完的部分。
-PIP_CACHE_REL = ".pip-cache/"
+# 容器里 pip 的安装目标与下载缓存。**容器内路径保持不变**(提示词和技能脚本都按
+# /workspace/.pylibs 写),但宿主上它们住在 agent 状态目录里(见 core.PYLIBS_DIR /
+# PIP_CACHE_DIR)—— 工作区是用户的成果树,包和缓存这种实现细节不该混进去。
+PYLIBS_IN_CONTAINER = "/workspace/.pylibs"
+PIP_CACHE_IN_CONTAINER = "/workspace/.pip-cache"
+# 宿主路径 -> 容器路径。缓存**必须持久**而不能放 /tmp:容器 /tmp 是 tmpfs,
+# 一销毁缓存就没了 —— 超时重试只能从头下载,大包永远卡在时限上(实测默认 PyPI
+# 下 numpy 要 94s,而容器默认时限是 60s)。
+_PERSISTENT_MOUNTS = (
+    (PYLIBS_DIR, PYLIBS_IN_CONTAINER),
+    (PIP_CACHE_DIR, PIP_CACHE_IN_CONTAINER),
+)
 # 可选的 pip 镜像。国内直连 PyPI 很慢(实测同一台机器:numpy 94s vs 清华源 4s),
 # 在 .env 里配 PIP_INDEX_URL 就能把安装时间压到秒级。留空 = 用官方 PyPI。
 PIP_INDEX_URL = os.environ.get("PIP_INDEX_URL", "").strip()
@@ -175,35 +183,32 @@ def _workspace_mounts() -> list[str]:
     (重叠挂载时 Docker 取最具体的那条)。容器在操作系统层面就写不动别处 ——
     不依赖模型配合,也没有"换个法子绕过去"的余地。
 
-    副作用要说清楚:受限的子 agent 在容器里**创建不了新文件到未授权的地方**,
-    `/tmp` 是 tmpfs 所以临时文件照常。**它自己的临时区**(见 core.scratch_scope)也挂成
-    可写 —— 那是给技能脚本产出中间文件用的,就在工作区里、能落到宿主上,不像 /tmp 那样
-    一关容器就没了。`.pylibs` 再单独开一个口子 —— 那是 pip 的安装目标,skills 里到处写着
-    `pip install --target /workspace/.pylibs`,堵了就没法装包了。
-
-    **`.pylibs` 这个例外原来是有副作用的**:它是受限子 agent 在容器里**唯一**能写的地方,
-    于是"没地方写"的中间产物全倒进去了 —— 实测一份 28KB 的 raw.json 和 45 个装好的包
-    混在一起。临时区补上之后,那个洞就不再是唯一出口了;但 `.pylibs` 本身还是得开着(pip 要用),
-    所以提示词里另外说清楚"那儿只放包"。
+    **pip 的包库和缓存**是两处例外:容器里所有 agent 都要能装包,所以宿主目录
+    (在 agent 状态目录里,不在工作区)挂到固定的 /workspace/.pylibs 和
+    /workspace/.pip-cache。路径对模型和技能脚本不变,但用户的成果树里不再出现
+    这两个目录。它们原来还兼作"受限子 agent 唯一的可写口子",于是中间产物往里倒
+    (实测一份 28KB 的 raw.json 和 45 个装好的包混在一起)—— 临时区补上之后,
+    那个洞不再是唯一出口了。
     """
     fs = ctx.current().fs
     if FS_ANY in fs.write:
-        return ["-v", f"{ROOT}:/workspace"]
-    out = ["-v", f"{ROOT}:/workspace:ro"]
-    writable = list(fs.write) + [s for s in fs.scratch if s not in fs.write]
-    if PYLIBS_REL not in writable:
-        writable.append(PYLIBS_REL)
-    # pip 缓存同理:受限的子 agent 也要能装包,而缓存目录不给写的话,pip 要么报错、
-    # 要么退回不缓存 —— 超时重试就又从零开始。
-    if PIP_CACHE_REL not in writable:
-        writable.append(PIP_CACHE_REL)
-    prepare_scopes(tuple(writable))       # 不该由挂载来"顺手建",但漏了也得兜住
-    for rel in writable:
-        p = (ROOT / rel).resolve()
-        if not p.is_relative_to(ROOT) or not p.exists():
-            continue                      # 越界的、建不出来的:直接跳过,绝不放宽
-        # 挂载点去掉末尾的 `/` —— 那个斜杠是给**匹配**看的方向标,不是路径的一部分
-        out += ["-v", f"{p}:/workspace/{rel.rstrip('/')}"]
+        out = ["-v", f"{ROOT}:/workspace"]
+    else:
+        out = ["-v", f"{ROOT}:/workspace:ro"]
+        writable = list(fs.write) + [s for s in fs.scratch if s not in fs.write]
+        prepare_scopes(tuple(writable))   # 不该由挂载来"顺手建",但漏了也得兜住
+        for rel in writable:
+            p = (ROOT / rel).resolve()
+            if not p.is_relative_to(ROOT) or not p.exists():
+                continue                  # 越界的、建不出来的:直接跳过,绝不放宽
+            # 挂载点去掉末尾的 `/` —— 那个斜杠是给**匹配**看的方向标,不是路径的一部分
+            out += ["-v", f"{p}:/workspace/{rel.rstrip('/')}"]
+    for host, inner in _PERSISTENT_MOUNTS:
+        try:
+            host.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            continue                      # 建不出来就别挂:pip 会退回容器内临时目录
+        out += ["-v", f"{host}:{inner}"]
     return out
 
 
@@ -234,12 +239,13 @@ def _docker_run(inner: list[str], timeout: int | None = None) -> str:
         "--pids-limit", str(CONTAINER_PIDS),
         "--tmpfs", "/tmp",
         "-e", "HOME=/tmp",
-        # PYTHONPATH 指向 workspace/.pylibs:agent 用 `pip install --target /workspace/.pylibs`
-        # 装一次就永久保留(workspace 是宿主盘,不随容器销毁),之后每次 run_python 都能 import。
-        "-e", "PYTHONPATH=/workspace/.pylibs",
-        # pip 的缓存落在工作区里(容器销毁后还在)+ 可选的国内镜像(见顶部说明)。
+        # PYTHONPATH 指向容器的 /workspace/.pylibs:agent 用
+        # `pip install --target /workspace/.pylibs` 装一次就永久保留(宿主目录在 agent
+        # 状态目录里,不随容器销毁),之后每次 run_python 都能 import。
+        "-e", f"PYTHONPATH={PYLIBS_IN_CONTAINER}",
+        # pip 的缓存落在宿主盘上(容器销毁后还在)+ 可选的国内镜像(见顶部说明)。
         # 少一次版本检查请求、失败多重试几次 —— 都是为一件事:让安装在时限内跑完。
-        "-e", "PIP_CACHE_DIR=/workspace/.pip-cache",
+        "-e", f"PIP_CACHE_DIR={PIP_CACHE_IN_CONTAINER}",
         "-e", "PIP_DISABLE_PIP_VERSION_CHECK=1",
         "-e", "PIP_RETRIES=5",
         *pip_env,

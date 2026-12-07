@@ -52,7 +52,7 @@ except ImportError:                     # pragma: no cover - 只有在环境没�
         "装一下就好:pip install -r requirements.txt"
     ) from None
 
-from .core import PROJECT_DIR, ROOT
+from .core import PROJECT_DIR, PYLIBS_DIR, ROOT
 
 SKILLS_DIR = PROJECT_DIR / "skills"
 # 技能目录在容器里的挂载点(只读;见 agent/tools/container.py)。技能脚本要从容器跑,
@@ -64,8 +64,9 @@ _RESOURCE_DIRS = ("scripts", "references", "assets")
 
 # 容器里第三方包的落地位置:agent 用 `pip install --target /workspace/.pylibs <包>` 装,
 # 容器再把它挂进 PYTHONPATH(见 agent/tools/container.py)。所以**宿主这边扫一眼这个目录**,
-# 就知道容器里装没装 —— 不必真起一个容器去问。
-PYLIBS = ROOT / ".pylibs"
+# 就知道容器里装没装 —— 不必真起一个容器去问。宿主的真实位置在 agent 状态目录里
+# (core.PYLIBS_DIR),不在用户工作区;容器里仍叫 /workspace/.pylibs。
+PYLIBS = PYLIBS_DIR
 
 # 一个依赖项能声明的东西。二选一 —— 一个 dep 只说一件事,别混着写。
 # 只有"宿主能确切回答"的两种才配进来,理由见模块开头。

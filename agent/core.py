@@ -110,6 +110,34 @@ def _resolve_workspace() -> Path:
 
 # 沙箱:所有文件操作都被限制在这个目录内
 ROOT = _resolve_workspace()
+
+
+def _workspace_key() -> str:
+    """工作区在状态根下的子目录名。用相对项目目录的路径拼,避免两个都叫
+    workspace 的不同位置撞在同一份状态上。"""
+    try:
+        rel = ROOT.relative_to(PROJECT_DIR).as_posix()
+    except ValueError:                 # 工作区将来可能被允许放到项目外
+        rel = ROOT.name
+    clean = "".join(c if (c.isalnum() or c in "-_") else "_" for c in rel.replace("/", "__"))
+    return clean or "workspace"
+
+
+# ---- agent 自己的状态目录:**不放进工作区** ----
+# 工作区是用户的"成果树",agent 的版本库、包缓存、回收站、记忆这些**运行状态**
+# 混进去,用户的备份/打包/git status 都会被污染,同名目录还会被误当成我们的。
+# 所以统一放这儿,和 sessions/ 同一个思路:状态出工作区,工作区只留成果。
+# 默认 `项目/.agent-state/<工作区>/`;AGENT_STATE_DIR 可整体换位置。
+STATE_BASE = Path(
+    os.environ.get("AGENT_STATE_DIR") or (PROJECT_DIR / ".agent-state")
+).resolve()
+STATE_DIR = STATE_BASE / _workspace_key()
+
+# 容器里装的第三方包和 pip 缓存。**宿主位置在状态目录**,但容器里仍挂到
+# /workspace/.pylibs —— 提示词和技能脚本都是按那个容器内路径写的,不能变。
+# 详见 tools/container.py 的 _PERSISTENT_MOUNTS。
+PYLIBS_DIR = STATE_DIR / "pylibs"
+PIP_CACHE_DIR = STATE_DIR / "pip-cache"
 # 工作区在容器里的挂载点。集中定义一次 —— 提示词里要告诉模型"容器里这个路径叫什么",
 # 挂载那边也要用,两处各写一个字符串迟早对不上。
 CONTAINER_WORKSPACE = "/workspace"
@@ -194,8 +222,14 @@ TRASH_DIR = ROOT / ".trash"
 MEMORY_FILE = ROOT / ".agent" / "memory.md"
 
 # ---- git:工作区内容的版本管理 ----
-# 仓库建在 workspace 内部(独立于项目根的 .git),元数据在 .git/ 里,整体不出沙箱
-GIT_DIR = ROOT / ".git"
+# **仓库放在状态目录里**,用 `--git-dir <状态>/git --work-tree <工作区>` 操作。
+# 不建在 workspace/.git 有两个原因:
+#   · 工作区可能(将来)就是用户自己的项目,那里的 .git 是**他的仓库** —— 我们
+#     不能往人家的仓库里 add/commit/switch,更不能改它的 info/exclude;
+#   · 工作区在沙箱里,agent 的文件工具够得到 .git/,写个钩子就能让宿主跑的 git
+#     执行任意命令(见 README 的已知风险)。搬到状态目录后这条路自然断了。
+# 老版本留在 workspace/.git 的仓库**不动它**(分不清是不是用户的),只是不再使用。
+GIT_DIR = STATE_DIR / "git"
 # 克隆进来的外部仓库统一放这里,每个自成一体,不干扰 workspace 根仓库的自管版本。
 # **不在启动时创建**:没人 clone 就不该在用户的工作区里凭空多一个目录(clone 工具
 # 落盘时会自己建父目录)。这条对 .trash/ 同理,见 tools/trash.py。
@@ -204,7 +238,10 @@ CLONES_DIR = ROOT / "clones"
 # agent 赖以运作、绝不能删/挪的目录。比"只在递归时检查"严格 —— 任何时候都不许碰。
 # 放在这里(而不是 trash 工具里)是因为 fs 的 move_file 和 trash 的删除类工具都要用,
 # 让工具之间互相 import 会成环(core 谁都不依赖,是唯一安全的公共落点)。
-PROTECTED_DIRS = (ROOT, TRASH_DIR, GIT_DIR, MEMORY_FILE.parent, CLONES_DIR)
+# **工作区里的 .git 无论新旧都保护** —— 它可能是用户自己的仓库(新的 agent 仓库
+# 已经搬到 STATE_DIR,但老工作区里那个还可能是我们的,也可能是用户的)。
+# STATE_DIR 本来就在 safe_path 之外,列进来是纵深防御。
+PROTECTED_DIRS = (ROOT, TRASH_DIR, ROOT / ".git", MEMORY_FILE.parent, CLONES_DIR, STATE_DIR)
 
 
 def is_system_dir(path: Path) -> bool:
