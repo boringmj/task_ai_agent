@@ -29,6 +29,14 @@ GIT_SAFE = {
 GIT_RISKY = {"reset", "revert", "merge", "pull", "push"}
 # 彻底不可逆或对纯本地版本管理无用:即使用户确认也拒绝
 GIT_FORBIDDEN = {"gc", "clean", "rebase", "filter-branch"}
+
+# **提示词里必须把名单写全。** 只写「常用:status、diff、log、add、commit、branch」
+# 会让模型把「没列出来」当成「不许用」,于是 show / tag / rev-parse / stash 这些
+# 明明在白名单里的指令也不敢调 —— 实测:用户指出后它强行试一次,成功了。
+# 名单从常量生成,以后增删指令不用再改描述,也就不会再漏。
+_GIT_SAFE_TEXT = "、".join(sorted(GIT_SAFE))
+_GIT_RISKY_TEXT = "、".join(sorted(GIT_RISKY))
+_GIT_FORBIDDEN_TEXT = "、".join(sorted(GIT_FORBIDDEN))
 # 工作区仓库要忽略的本地状态目录(含容器持久化的 .pylibs 包、agent 的临时区)
 GIT_EXCLUDE = (".agent/", ".trash/", "clones/", "__pycache__/", ".pylibs/", ".tmp/",
                # pip 的下载缓存(见 container.py):容器每次重建都要用它,但不该进版本库
@@ -182,8 +190,11 @@ def _git_clone(repo: Path, *args: str) -> str:
     description="执行 git 子命令。默认(不给 repo)操作工作区根仓库,管 workspace 内容自己的版本。"
                 "clone 外部仓库时用 'clone <url> <clones/下的目录>',仓库会落在 clones/ 下,独立于根仓库。"
                 "操作克隆进来的仓库时,把 repo 设成 'clones/xxx'。"
-                "常用:status、diff、log、add、commit、branch。只白名单放行安全指令;"
-                "reset/merge/pull/push 等会改动历史或连远程的必须 confirm=true。改完文件先 status 看看,再 add + commit 存版本。",
+                f"可直接执行的安全指令(都在白名单里,不用 confirm):{_GIT_SAFE_TEXT}。"
+                f"需要 confirm=true 的(会改动历史或连远程):{_GIT_RISKY_TEXT};"
+                "确认前先征求用户同意。"
+                f"禁止:{_GIT_FORBIDDEN_TEXT}。"
+                "改完文件先 status 看看,再 add + commit 存版本。",
     parameters={
                 "type": "object",
                 "properties": {
@@ -193,7 +204,7 @@ def _git_clone(repo: Path, *args: str) -> str:
                     },
                     "confirm": {
                         "type": "boolean",
-                        "description": "仅用于会改动 git 历史或连远程的命令(reset/merge/pull/push)。是否已获得用户确认,默认 false",
+                        "description": f"仅用于会改动 git 历史或连远程的命令({_GIT_RISKY_TEXT})。是否已获得用户确认,默认 false",
                     },
                     "repo": {
                         "type": "string",
@@ -235,7 +246,7 @@ def git(command: str, confirm: bool = False, repo: str = ".") -> str:
     if sub in GIT_FORBIDDEN:
         raise PermissionError(
             f"git {sub} 被禁止:它对纯本地的工作区版本管理无用,或不可逆。"
-            f"需要的版本操作优先用 status/add/commit/log/branch/stash。"
+            f"需要的版本操作优先用这些安全指令:{_GIT_SAFE_TEXT}。"
         )
     if sub == "clone":
         # 克隆只在工作区根做(它往 clones/ 写新仓库),不能在克隆出来的仓库里再克隆
@@ -244,9 +255,12 @@ def git(command: str, confirm: bool = False, repo: str = ".") -> str:
         return _git_clone(target, *parts)  # 不调用 _git_ensure_repo,避免抢占目标目录
 
     if sub not in GIT_SAFE and sub not in GIT_RISKY:
-        # 白名单之外的一律不接受 —— 宁可不放行,也不靠黑名单逐个封
+        # 白名单之外的一律不接受 —— 宁可不放行,也不靠黑名单逐个封。
+        # **报错里把两类都列出来**:模型撞到这条时才知道 pull/push 不是"没有",
+        # 而是"要 confirm";只列安全指令会让它以为这些也用不了。
         raise PermissionError(
-            f"git {sub} 不在允许的指令里。可用:{'、'.join(sorted(GIT_SAFE))}。"
+            f"git {sub} 不在允许的指令里。可直接执行:{_GIT_SAFE_TEXT};"
+            f"需要 confirm=true:{_GIT_RISKY_TEXT};clone 用 'clone <url> <clones/目录>'。"
         )
     if sub in GIT_RISKY and not confirm:
         return (
