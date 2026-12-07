@@ -231,10 +231,8 @@ MEMORY_FILE = ROOT / ".agent" / "memory.md"
 # 每轮自动快照是另一回事:它绝不能动用户的仓库,所以影子仓库放在会话目录里
 # (见 snapshot.py)。两套东西各管各的。
 GIT_DIR = ROOT / ".git"
-# 克隆进来的外部仓库统一放这里,每个自成一体,不干扰 workspace 根仓库的自管版本。
-# **不在启动时创建**:没人 clone 就不该在用户的工作区里凭空多一个目录(clone 工具
-# 落盘时会自己建父目录)。这条对 .trash/ 同理,见 tools/trash.py。
-CLONES_DIR = ROOT / "clones"
+# 克隆进来的外部仓库不设固定目录:用户可能自己要用某个名字(比如 clones/),
+# 位置由 clone 的目标参数决定,工具不再替用户占住一个目录。
 
 # agent 赖以运作、绝不能删/挪的目录。比"只在递归时检查"严格 —— 任何时候都不许碰。
 # 放在这里(而不是 trash 工具里)是因为 fs 的 move_file 和 trash 的删除类工具都要用,

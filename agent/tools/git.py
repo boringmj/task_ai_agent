@@ -8,9 +8,9 @@ import subprocess
 from pathlib import Path
 
 from ..core import (
-    CLONES_DIR,
     GIT_DIR,
     ROOT,
+    is_system_dir,
     safe_path,
     _assert_public_url,
 )
@@ -37,7 +37,9 @@ GIT_FORBIDDEN = {"gc", "clean", "rebase", "filter-branch"}
 _GIT_SAFE_TEXT = "、".join(sorted(GIT_SAFE))
 _GIT_RISKY_TEXT = "、".join(sorted(GIT_RISKY))
 _GIT_FORBIDDEN_TEXT = "、".join(sorted(GIT_FORBIDDEN))
-# 工作区仓库要忽略的本地状态目录(含容器持久化的 .pylibs 包、agent 的临时区)
+# 工作区仓库要忽略的本地状态目录(含容器持久化的 .pylibs 包、agent 的临时区)。
+# clones/ 只是**惯例**目录(技能脚本按它写),不再是强制位置 —— 克隆到别处也允许,
+# 所以这里继续忽略它只为照顾照旧习惯的用户;克隆到别处的仓库由模型自己别 add 进根仓库。
 GIT_EXCLUDE = (".agent/", ".trash/", "clones/", "__pycache__/", ".pylibs/", ".tmp/",
                # pip 的下载缓存(见 container.py):容器每次重建都要用它,但不该进版本库
                ".pip-cache/")
@@ -142,10 +144,14 @@ def _git_ensure_repo() -> None:
 
 
 def _git_clone(repo: Path, *args: str) -> str:
-    """把外部仓库克隆进 CLONES_DIR 下的一个新子目录。
+    """把外部仓库克隆进工作区里的任意新子目录。
+
+    **目标位置不再强制** —— 用户可能自己要用某个目录(比如 clones/),agent 不该
+    把它占住。给什么路径就克隆到哪(必须仍在工作区内),不给就按仓库名落在工作区根,
+    和 `git clone` 的习惯一致。
 
     clone 自带 .git,不需要 workspace 根仓库预先 init —— 这正是之前"自动初始化
-    导致冲突"的根源。所以克隆走这条路,并在克隆后再检查目标是否是个有效仓库。
+    导致冲突"的根源。
     """
     if not args:
         raise ValueError("clone 需要一个仓库 URL。")
@@ -155,19 +161,25 @@ def _git_clone(repo: Path, *args: str) -> str:
         raise PermissionError("clone 只接受以 http:// 或 https:// 开头的 URL。")
     _assert_public_url(url)  # 复用抓取那套 SSRF 防护:公网才可,不许打内网
 
-    # 目标目录必须显式给出,且落在 CLONES_DIR 下;缺省则直接用仓库名,头、尾都按 URL 来
     parts = list(args)
     given_dest = next((i for i, a in enumerate(parts) if a == url), None)
     dest_arg = parts[given_dest + 1] if given_dest is not None and given_dest + 1 < len(parts) else ""
 
     if dest_arg:
-        dest = safe_path(dest_arg, "write")
-        if dest == CLONES_DIR or not dest.is_relative_to(CLONES_DIR):
-            raise PermissionError(f"克隆目标必须位于 clones/ 目录内(不能是工作区根),收到:{dest}")
+        dest = safe_path(dest_arg, "write")      # 已在工作区内,且过了当前 agent 的写权限
+        if dest == ROOT:
+            raise PermissionError("克隆目标不能是工作区根目录本身,给一个子目录(如 myrepo 或 vendor/myrepo)。")
+        if is_system_dir(dest):
+            raise PermissionError(f"克隆目标不能是 agent 的系统目录:{dest}")
+        # 把校验过的绝对路径回填给 git,免得"检查的是一个路径、实际落到另一个路径"
+        parts[given_dest + 1] = str(dest)
     else:
-        # 没给目标目录,就按 URL 的仓库名落到 clones/ 下
-        name = url.rstrip("/").split("/")[-1]
-        dest = CLONES_DIR / name
+        # 没给目标目录:按 URL 的仓库名落在工作区根(和 git clone 的默认一致)。
+        # 名字来自外部输入,必须挡掉 ".." 之类能拼出工作区外的写法。
+        name = url.rstrip("/").split("/")[-1].removesuffix(".git")
+        dest = (ROOT / name).resolve()
+        if not dest.is_relative_to(ROOT) or dest == ROOT:
+            raise PermissionError(f"从 URL 推不出合法的仓库名,请显式给目标目录:{name!r}")
         parts.append(str(dest))
 
     dest.parent.mkdir(parents=True, exist_ok=True)
@@ -190,8 +202,9 @@ def _git_clone(repo: Path, *args: str) -> str:
     #      并排提交是互相锁死。提交这种"给整批改动定一个点"的动作,本来就该由
     #      协调者做。
     description="执行 git 子命令。默认(不给 repo)操作工作区根仓库,管 workspace 内容自己的版本。"
-                "clone 外部仓库时用 'clone <url> <clones/下的目录>',仓库会落在 clones/ 下,独立于根仓库。"
-                "操作克隆进来的仓库时,把 repo 设成 'clones/xxx'。"
+                "clone 外部仓库时用 'clone <url> <目标目录>',目标可以是工作区里任意子目录"
+                "(不给就按仓库名落在工作区根);克隆出来的仓库独立于根仓库。"
+                "操作工作区里的其他仓库时,把 repo 设成那个仓库的根目录(如 'clones/xxx' 或 'myrepo')。"
                 f"可直接执行的安全指令(都在白名单里,不用 confirm):{_GIT_SAFE_TEXT}。"
                 f"需要 confirm=true 的(会改动历史或连远程):{_GIT_RISKY_TEXT};"
                 "确认前先征求用户同意。"
@@ -210,7 +223,7 @@ def _git_clone(repo: Path, *args: str) -> str:
                     },
                     "repo": {
                         "type": "string",
-                        "description": "要操作哪个仓库:默认 '.' 是工作区根仓库;操作克隆进来的外部仓库时填 'clones/仓库名'",
+                        "description": "要操作哪个仓库:默认 '.' 是工作区根仓库;工作区里的其他仓库填它的根目录(如 'clones/仓库名' 或 'vendor/lib')",
                     },
                 },
                 "required": ["command"],
@@ -218,26 +231,33 @@ def _git_clone(repo: Path, *args: str) -> str:
 )
 def git(command: str, confirm: bool = False, repo: str = ".") -> str:
     """在某个 git 仓库里执行 git 子命令。默认仓库是 workspace 根(自管版本);
-    操作克隆进来的外部仓库时,把 repo 设成如 "clones/adminservice-collaboration"。
+    工作区里的其他仓库(克隆进来的、用户自己的)把 repo 设成它的根目录。
 
     不给 shell,只做 argv 级调用,所以不存在命令注入。"命令"是你要执行的 git
     子命令,例如 "status" 或 "commit -am '更新配置'"。
     """
     target = (ROOT / repo).resolve()
+    if not target.is_relative_to(ROOT):
+        raise PermissionError(f"git 只能操作工作区里的仓库,收到:{target}")
     if target == ROOT:
         # 工作区根仓库:确保已初始化,再走固定的 --git-dir/--work-tree
         _git_ensure_repo()
         is_root_repo = True
     else:
-        # 操作克隆进来的外部仓库:必须是 clones/ 下的、且确认是有效仓库
-        if not target.is_relative_to(CLONES_DIR):
-            raise PermissionError(f"git 只能操作工作区根或 clones/ 下的仓库,收到:{target}")
+        # 工作区里的其他仓库:**位置不限制**(clones/ 只是惯例),但必须是仓库根目录。
+        if is_system_dir(target):
+            raise PermissionError(f"{target} 是 agent 的系统目录,不能当仓库操作")
         if not target.is_dir():
-            raise FileNotFoundError(f"仓库 {target} 不存在;若是要克隆外部仓库,请用 git clone <url> <clones/下的目录>")
-        check = _git_run_in(target, "rev-parse", "--git-dir")
-        if check.returncode != 0:
-            raise ValueError(f"{target} 不是一个有效的 git 仓库(可能还未完成克隆)。")
-        target = target.resolve()  # 记录真实路径供后续 -C 使用
+            raise FileNotFoundError(f"仓库目录 {target} 不存在;若是要克隆外部仓库,请用 git clone <url> <目标目录>")
+        # --show-toplevel 而不是 --git-dir:后者在**子目录**里也会成功(git 会向上找),
+        # 那会让 `repo=某个子目录` 悄悄操作到外层仓库,路径也相对子目录解释 —— 太容易错。
+        check = _git_run_in(target, "rev-parse", "--show-toplevel")
+        top = check.stdout.strip()
+        if check.returncode != 0 or not top or Path(top).resolve() != target:
+            raise ValueError(
+                f"{target} 不是一个独立 git 仓库的根目录。"
+                f"要操作克隆进来的仓库,repo 填它的根目录(如 'clones/xxx')。"
+            )
         is_root_repo = False
 
     parts = shlex.split(command)  # 转义交给 shlex 处理,别手写 split
@@ -251,9 +271,9 @@ def git(command: str, confirm: bool = False, repo: str = ".") -> str:
             f"需要的版本操作优先用这些安全指令:{_GIT_SAFE_TEXT}。"
         )
     if sub == "clone":
-        # 克隆只在工作区根做(它往 clones/ 写新仓库),不能在克隆出来的仓库里再克隆
+        # 克隆统一从工作区根发起(目标位置由参数决定),不允许在当前仓库里嵌套克隆
         if not is_root_repo:
-            raise PermissionError("只能在工作区根仓库里执行 clone,不能嵌套克隆。")
+            raise PermissionError("只能在工作区根仓库里执行 clone;目标目录用参数指定。")
         return _git_clone(target, *parts)  # 不调用 _git_ensure_repo,避免抢占目标目录
 
     if sub not in GIT_SAFE and sub not in GIT_RISKY:
@@ -262,7 +282,7 @@ def git(command: str, confirm: bool = False, repo: str = ".") -> str:
         # 而是"要 confirm";只列安全指令会让它以为这些也用不了。
         raise PermissionError(
             f"git {sub} 不在允许的指令里。可直接执行:{_GIT_SAFE_TEXT};"
-            f"需要 confirm=true:{_GIT_RISKY_TEXT};clone 用 'clone <url> <clones/目录>'。"
+            f"需要 confirm=true:{_GIT_RISKY_TEXT};clone 用 'clone <url> <目标目录>'。"
         )
     if sub in GIT_RISKY and not confirm:
         return (

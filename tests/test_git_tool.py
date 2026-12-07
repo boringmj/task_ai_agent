@@ -13,6 +13,8 @@ import pytest
 from agent.tools import git as gt
 from agent.tools.registry import TOOLS
 
+from helpers import WS
+
 
 def _description() -> str:
     for item in TOOLS:
@@ -65,3 +67,49 @@ def test_an_unknown_command_error_lists_both_whitelists(monkeypatch):
     assert gt._GIT_SAFE_TEXT in message
     assert gt._GIT_RISKY_TEXT in message
     assert "clone" in message
+
+
+def test_clone_can_land_anywhere_in_the_workspace(monkeypatch):
+    """clones/ 只是惯例,不是强制位置 —— 用户可能自己要用那个目录。"""
+    monkeypatch.setattr(gt, "_git_ensure_repo", lambda: None)
+    monkeypatch.setattr(gt, "_assert_public_url", lambda url: None)
+    calls: list[tuple] = []
+    monkeypatch.setattr(
+        gt, "_git_run_in",
+        lambda repo, *args: calls.append((repo, args)) or SimpleNamespace(
+            returncode=0, stdout="", stderr=""))
+
+    out = gt.git("clone https://example.com/team/proj.git vendor/proj")
+
+    assert "vendor/proj" in out or str(WS / "vendor" / "proj") in out
+    args = calls[0][1]
+    assert str(WS / "vendor" / "proj") in args, "目标目录该原样交给 git"
+
+
+def test_clone_target_must_stay_in_the_workspace(monkeypatch):
+    """位置自由,但仍在工作区里 —— 越界的目标照旧拒绝。"""
+    monkeypatch.setattr(gt, "_git_ensure_repo", lambda: None)
+    monkeypatch.setattr(gt, "_assert_public_url", lambda url: None)
+
+    with pytest.raises(PermissionError):
+        gt.git("clone https://example.com/proj.git ../outside")
+
+
+def test_repo_param_cannot_escape_the_workspace():
+    with pytest.raises(PermissionError):
+        gt.git("status", repo="..")
+
+
+def test_any_repository_root_in_the_workspace_is_usable(monkeypatch):
+    """不只是 clones/ 下的仓库 —— 工作区里任何位置的仓库都能用 repo 指定。"""
+    repo = WS / "vendor" / "lib"
+    repo.mkdir(parents=True)
+
+    def fake(run_repo, *args):
+        if args[:2] == ("rev-parse", "--show-toplevel"):
+            return SimpleNamespace(returncode=0, stdout=str(repo), stderr="")
+        return SimpleNamespace(returncode=0, stdout="ok", stderr="")
+
+    monkeypatch.setattr(gt, "_git_run_in", fake)
+
+    assert gt.git("status", repo="vendor/lib") == "ok"

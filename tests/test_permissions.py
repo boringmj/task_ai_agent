@@ -148,8 +148,8 @@ def test_is_system_dir_keeps_the_agents_own_house_out_of_reach():
     assert core.is_system_dir(core.ROOT)
     assert core.is_system_dir(core.GIT_DIR / "config")
     assert core.is_system_dir(core.MEMORY_FILE)
-    assert not core.is_system_dir(core.CLONES_DIR / "repo" / "x"), \
-        "clones/ 是克隆进来的内容,里面的文件该能正常删除/移动"
+    assert not core.is_system_dir(core.ROOT / "clones" / "repo" / "x"), \
+        "clones/ 只是惯例目录,里面的文件该能正常删除/移动"
     assert not core.is_system_dir(core.TRASH_DIR / "a.txt"), \
         ".trash/ 移出了保护名单;清空/还原仍走专用工具"
     assert not core.is_system_dir(helpers.WS / "notes.md"), "普通文件不是系统目录"
