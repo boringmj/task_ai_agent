@@ -53,6 +53,21 @@ def test_prethink_is_a_separate_request_without_tools(monkeypatch):
     assert "{transcript}" not in user_text and "{user_input}" not in user_text
 
 
+def test_prompts_keep_the_conversational_initiative_rule():
+    """闲聊不该被 AI 抢话 —— 这条规则写在前置思考器的说明里,不能悄悄丢。"""
+    from agent import prompts
+
+    assert "对话主导权" in prompts.load("prethink_instruction")
+    assert "主导权在用户" in prompts.load("prethink")
+    # 光说「别引导」不够,得把最常见的抢话句式点名
+    assert "有什么可以帮你" in prompts.load("prethink_instruction")
+    assert "有什么可以帮你" in prompts.load("prethink")
+    assert "别抢用户的话头" in prompts.load("common")
+    # 主响应模型自己也必须知道这条规则,不能只写在前置思考器的提示词里
+    assert "把节奏留给用户" in prompts.load("system")
+    assert "硬性要求" in prompts.load("prethink_instruction")
+
+
 def test_prethink_adds_the_heading_when_the_model_omits_it(monkeypatch):
     rec = _Recorder(reply="## 用户原始输入\n\n你好")
     monkeypatch.setattr(llm, "client", rec)
