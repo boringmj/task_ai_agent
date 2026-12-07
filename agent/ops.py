@@ -45,8 +45,8 @@ def ops_file(sid: str) -> Path:
     return session_dir(sid) / "ops.jsonl"
 
 
-def _session_id() -> str:
-    """这笔账记到哪个会话名下。
+def session_id() -> str:
+    """这笔账记到哪个会话名下(公开给 snapshot 用,两处必须是同一套归属逻辑)。
 
     子 agent 用**自己**的 ctx.session —— 它是被派出去那一刻的会话,/switch 换掉
     前台会话也不该把它的账挪走(挪了它干活的痕迹就和它的任务目录分了家)。
@@ -131,7 +131,7 @@ def begin(name: str, spec: tuple | None, args: dict) -> _Call | None:
                 entries.append(item)
         if not entries:
             return None
-        return _Call(_session_id(), me.task_id or "main", name, entries)
+        return _Call(session_id(), me.task_id or "main", name, entries)
     except Exception:  # noqa: BLE001 - 审计是旁路,记账失败只等于这笔没记
         return None
 

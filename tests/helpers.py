@@ -55,6 +55,9 @@ os.environ["CONVERSATION_TITLE"] = "0"
 os.environ["FETCH_PROVIDER"] = "local"
 os.environ["SEARCH_PROVIDER"] = "deepseek"
 os.environ["SUBAGENT_MAX_STEPS"] = "20"      # 测试里的脚本都很短,步数上限调小更早暴露问题
+# **测试默认不拍每轮快照** —— 快照要真起 git 子进程(每次约几百毫秒),走 loop.run 的
+# 用例一多套件就慢得没法跑。要测快照的用例自己把 AUTO_SNAPSHOT 打开。
+os.environ["AUTO_SNAPSHOT"] = "0"
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 

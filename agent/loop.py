@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from . import ctx, prompts
+from . import ctx, prompts, snapshot
 from .core import (
     AUTO_COMPACT_RATIO,
     MAX_STEPS,
@@ -229,7 +229,23 @@ def run(user_input: str | None, messages: list[dict], max_steps: int | None = No
     主 agent 和子 agent 用的是**同一个循环** —— 差别只在步数上限和各自的上下文
     (子 agent 的上下文是它自己那份,见 ctx.py)。同一套逻辑跑两种角色,才不会出现
     "主 agent 会做的事子 agent 不会"这种莫名其妙的不一致。
+
+    这一层只做包装:**不管一轮怎么收场(说完、报错、被步数上限砍、挂起等回话),
+    收尾都给工作区拍一张时点快照**(见 agent/snapshot.py)。放在 finally 里,
+    因为收场路径有五条,逐条挂必漏一条。快照失败不影响对话 —— 它是安全网,
+    网破了不该带倒主流程。
     """
+    try:
+        return _run_turn(user_input, messages, max_steps=max_steps)
+    finally:
+        try:
+            snapshot.end_of_turn()
+        except Exception:  # noqa: BLE001 - 双保险:end_of_turn 自己已兜过一层
+            pass
+
+
+def _run_turn(user_input: str | None, messages: list[dict], max_steps: int | None = None) -> str:
+    """一轮的实现(由 run 包装,见那边的说明)。"""
     steps = max_steps or MAX_STEPS
     # 搜索配额和待注入图片都按轮重置 —— 而且重置的是**当前 agent** 的那一份
     reset_turn_searches()  # 子 agent 跑自己的循环时,重置的是它自己的配额

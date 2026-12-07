@@ -405,6 +405,14 @@ def _make_stdio_forgiving() -> None:
 
 
 def _on_exit() -> None:
+    # 退出前补拍最后一张快照 —— 后台子 agent 可能在用户最后一次敲键盘**之后**还改过
+    # 文件,那些改动不会再有轮末快照了,这儿补上。尽力而为,失败不该阻止退出。
+    try:
+        from . import snapshot
+        snapshot.end_of_turn()
+    except Exception:  # noqa: BLE001
+        pass
+
     # 先把还在跑的子 agent 叫停并等一小会儿 —— 它们是 daemon 线程,主线程一退
     # 解释器就开始关停,那时还有线程碰 stdout 会直接 Fatal error(见 tasks.shutdown)
     try:
