@@ -20,6 +20,7 @@ def memory_text() -> str:
 
 
 @tool(
+    touches=((".agent/memory.md", "write"),),
     description="把一条需要跨会话记住的关键事实写进长期记忆(追加,不覆盖已有记录)。"
                 "**主动用**:发现用户偏好、习惯、禁忌、重要约定或项目背景时,当场就记下来,"
                 "别等用户提醒你记 —— 下一次会话你不会记得任何事。"
@@ -63,6 +64,7 @@ def remember(content: str) -> str:
 
 
 @tool(
+    touches=((".agent/memory.md", "read"),),
     description="读取当前的全部长期记忆。需要回忆以前记下的关键信息、或确认自己记住了什么时使用。",
     parameters={"type": "object", "properties": {}},
 )

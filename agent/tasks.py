@@ -629,8 +629,10 @@ def _run(t: Task) -> None:
     **上下文必须在线程内部 use()** —— 新线程不继承父线程的上下文(ContextVar 的规矩),
     忘了这一步,它的图片、搜索配额、用量会落到那个兜底上下文上,等于全部丢失。
     """
+    # session 的口径和 _dir() 一致(t.session or _sid()):恢复回来的任务带着
+    # 自己的会话,极少数没带的,落账到当前会话总比丢了好。
     c = ctx.AgentCtx(role="sub", task_id=t.id, label=t.id, vm_grant=t.vm,
-                     fs=t.fs, console=_buffer_console(t.id))
+                     fs=t.fs, console=_buffer_console(t.id), session=t.session or _sid())
     t.ctx = c                                     # 保留引用,供 /subtasks 查状态
     outcome = "done"
     try:

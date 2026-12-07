@@ -158,6 +158,10 @@ class AgentCtx:
     role: str = "main"          # "main" / "sub"
     task_id: str = ""           # 子 agent 的任务 id;主 agent 为空
     label: str = ""             # 输出前缀(如 "a3");主 agent 为空 —— 不加前缀
+    # 这份上下文属于哪个会话(**仅子 agent 填**,取它被派出去那一刻的会话,见 tasks._run)。
+    # 主 agent 留空:它跟着"当前会话"走,而会话会被 /switch 换掉,存下来就过期了
+    # (和 cli._main_grant 同一个坑)—— 需要时现取(见 ops._session_id)。
+    session: str = ""
 
     # ---- 授权(跟着 agent 走,不跟着进程走)----
     # VM 是**一份**、主和子共享,子 agent 没有自己的机器 —— 所以由主 agent 在派活时

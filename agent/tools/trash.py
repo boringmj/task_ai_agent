@@ -56,6 +56,7 @@ def _delete_one(path: str) -> str:
 
 
 @tool(
+    touches=(("path", "delete"),),
     description="删除工作区内的文件 —— 实际是移入 .trash/ 回收站(可用 restore_file 还原),不是物理删除。"
                 "**path 可以给数组,一次删多个**(上限 20 个)。"
                 "删除是破坏性操作:调用前必须取得用户明确同意,不要自作主张;批量删更是如此 —— "
@@ -114,6 +115,7 @@ def _trash_dest(name: str) -> Path:
 
 
 @tool(
+    touches=(("path", "delete"),),
     description="删除工作区里的一个目录,实际是移入 .trash/ 回收站而非物理删除。"
                 "目录必须是空的才能直接删;非空目录要带 recursive=true 显式确认,表示同意连带删除里面的所有内容。"
                 "工作区根目录以及 .trash/.git/.agent 这些系统目录一律拒绝,防止 agent 自毁。"
@@ -228,6 +230,7 @@ def _trash_timestamp(trash_path: Path) -> datetime | None:
 
 
 @tool(
+    touches=(("trashed_name", "restore"),),
     description="把回收站里的文件还原到它原来的路径。**trashed_name 可以给数组,一次还原多个**"
                 "(误删一批时就该一次全捞回来)。还原前会先检查原位置是否有同名文件:"
                 "如果原位置已被占用,调用会失败并告诉你,此时应当先征求用户同意再带 overwrite=true 重试。"
@@ -319,6 +322,7 @@ def _restore_one(trashed_name: str, overwrite: bool) -> str:
 
 
 @tool(
+    touches=(("name", "delete"),),
     description="永久删除回收站里的内容(**不可恢复**)。给 name 就只删回收站里的那一项(不必清空全部);"
                 "不给 name 则清空全部,过期的文件本来也会在启动时自动清理。"
                 "回收站里有哪些项,用 list_files(\".trash\", show_hidden=true) 看。"

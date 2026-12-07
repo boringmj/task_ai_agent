@@ -16,16 +16,18 @@ import queue
 import threading
 from pathlib import Path
 
-from .. import ctx
+from .. import ctx, ops
 
 _TOOL_FUNCS: dict[str, object] = {}   # 工具名 -> 实现函数
 _TOOL_AGENTS: dict[str, tuple] = {}   # 工具名 -> 谁能调用(默认授权)
 _TOOL_LONG_RUNNING: dict[str, bool] = {}   # 工具名 -> 是否按"长任务"执行(见 dispatch_interruptibly)
+_TOOL_TOUCHES: dict[str, tuple] = {}  # 工具名 -> ((参数名, 动作), ...) —— 它声明自己碰了哪些路径
 _TOOLS: list[dict] = []               # 全部工具的 JSON schema(发给模型看)
 
 
 def tool(description: str, parameters: dict | None = None, name: str | None = None,
-         agents: tuple = ("main",), long_running: bool = False):
+         agents: tuple = ("main",), long_running: bool = False,
+         touches: tuple | None = None):
     """把一个函数登记为模型可调用的工具,并附上它的 JSON schema。
 
     description 写清楚"什么时候用它",模型选工具主要靠这段文字;parameters 是
@@ -42,6 +44,14 @@ def tool(description: str, parameters: dict | None = None, name: str | None = No
     `long_running` 标的是"这个工具会阻塞好几秒到几分钟"。标了之后循环会把它放进
     工作线程、主线程轮询等待 —— 不这样的话,等待期间 Ctrl+C 在 Windows 上根本按不动
     (主线程卡在 C 调用里,中断出不来)。**只标真会久的**:每个工具一个线程,快工具不值得。
+
+    `touches` 声明这个工具**碰了哪些路径参数**,供操作审计用(见 agent/ops.py):每项是
+    (参数名, 动作) 对,动作认 read / write / delete / restore / scan。数组参数逐个记;
+    **参数名在参数里找不到时,把它当字面路径**(给 remember 这种写死 .agent/memory.md
+    的工具用)。scan 是「批量遍历」(grep/find/list):声明它只为过启动体检,**不进日志**
+    —— 一次搜索几百条路径,记下来只会把真正的改动淹没。不声明(缺省 None)= 这个工具
+    不碰文件,不参与审计;**直接碰文件的模块(fs/trash/memory)里的工具必须声明**,
+    哪怕声明成 touches=()(见 _check_file_tools_declare_touches)。
     """
     def decorate(fn):
         tool_name = name or fn.__name__
@@ -50,6 +60,14 @@ def tool(description: str, parameters: dict | None = None, name: str | None = No
         bad = [a for a in agents if a not in ("main", "sub")]
         if bad:
             raise RuntimeError(f"工具 {tool_name} 的 agents 里有不认识的角色 {'、'.join(bad)}")
+        if touches is not None:
+            for item in touches:
+                if not (isinstance(item, tuple) and len(item) == 2
+                        and isinstance(item[0], str) and item[1] in ops.MODES):
+                    raise RuntimeError(
+                        f"工具 {tool_name} 的 touches 声明不对:{item!r} —— "
+                        f"每项要写成 (参数名, 动作),动作认 {'/'.join(ops.MODES)}")
+            _TOOL_TOUCHES[tool_name] = tuple(touches)
         _TOOL_FUNCS[tool_name] = fn
         _TOOL_AGENTS[tool_name] = tuple(agents)
         _TOOL_LONG_RUNNING[tool_name] = bool(long_running)
@@ -105,6 +123,33 @@ def _discover() -> None:
             continue
         importlib.import_module(f"{pkg}.{path.stem}")
     _check_no_private_tools()
+    _check_file_tools_declare_touches()
+
+
+# 直接碰工作区文件的模块。这里面的**每一个**工具都必须声明 touches(哪怕 touches=()
+# —— 「我什么都不碰」也是一句要写下来的话,和 @command 的 usage 必填是同一个道理)。
+# 以后新开一个会写文件的模块,得**有意**把名字加进来 —— 这正是要的效果:审计的盲区
+# 只能靠显式扩大,不能靠没人注意悄悄漏进去。
+_FILE_TOOL_MODULES = tuple(f"{__name__.rsplit('.', 1)[0]}.{m}" for m in ("fs", "trash", "memory"))
+
+
+def _check_file_tools_declare_touches() -> None:
+    """注册表体检:文件模块里的工具必须声明 touches,漏了启动就报错。
+
+    审计只记**声明过**的调用 —— 一个能改文件的工具没声明,它的一切操作就都从
+    /ops 里消失了,而且不会有任何报错。所以这道检查必须在启动时把漏声明的
+    拦下来:漏声明 = 审计有盲区,这是要在加工具的当场发现的,不是等用户翻账时。
+    """
+    missing = sorted(
+        tool_name for tool_name, fn in _TOOL_FUNCS.items()
+        if fn.__module__ in _FILE_TOOL_MODULES and tool_name not in _TOOL_TOUCHES
+    )
+    if missing:
+        raise RuntimeError(
+            f"这些工具直接碰文件却没声明 touches:{missing} —— "
+            f"在 @tool 里加 touches=...(各项写成 (参数名, 动作),动作认 {'/'.join(ops.MODES)};"
+            f"批量遍历用 scan,什么都不碰写 touches=())。不声明,它们的所有操作都不会进 /ops。"
+        )
 
 
 def _check_no_private_tools() -> None:
@@ -159,10 +204,25 @@ def dispatch(name: str, arguments: str) -> str:
     if denied:
         return f"错误:{denied}"
 
+    # 审计在**授权通过之后、执行之前**开账:被拒的调用什么都没碰,不记;
+    # 失败的调用照记 —— 报错前可能已经动了一半,那正是要查的时候。
+    # 记账自身出任何问题都不影响工具(见 ops.begin 的说明)。
+    audit = None
     try:
-        return str(func(**json.loads(arguments)))
+        args = json.loads(arguments)
+        audit = ops.begin(name, _TOOL_TOUCHES.get(name), args)
+        result = str(func(**args))
     except Exception as exc:  # noqa: BLE001 - 任何异常都应该反馈给模型
+        if audit is not None:
+            audit.fail(exc)
         return f"错误:{type(exc).__name__}: {exc}"
+    except BaseException as exc:    # Ctrl+C / 系统退出:账照记,中断原样交上去
+        if audit is not None:
+            audit.fail(exc)
+        raise
+    if audit is not None:
+        audit.done()
+    return result
 
 
 _LONG_POLL = 0.25       # 主线程多久回一次字节码(和 tasks.WAIT_POLL 一致)

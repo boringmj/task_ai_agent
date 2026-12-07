@@ -1,0 +1,80 @@
+"""/ops:翻 AI 的操作账 —— 本会话里它(主 agent 和每个子 agent)动过哪些文件。
+
+这条指令是**用户私有的**(hidden_from_model,注册时就不进模型的系统提示词):
+账本是用户核对用的,不是给模型表演用的。它自己的文件工具也够不到这份账
+(sessions/ 在工作区外),两头都干净。
+"""
+from __future__ import annotations
+
+from . import Context, command
+from .. import ops
+from ..session import current_session_id
+
+# 默认给最近多少条。全量可能上千行,默认只看尾巴,要全量有 all。
+DEFAULT_LIMIT = 50
+
+# 动作怎么读给人看。账是给用户翻的,别让他对着一堆英文猜。
+_MODE_LABEL = {"read": "读", "write": "写", "delete": "删", "restore": "还原"}
+
+
+def _fmt_size(n) -> str:
+    return "?" if n is None else f"{n} B"
+
+
+def _fmt_path(item: dict) -> str:
+    mode = _MODE_LABEL.get(item.get("mode"), item.get("mode", "?"))
+    text = f"{item['p']}  {mode}"
+    if item.get("mode") == "write":
+        before, after = item.get("before"), item.get("after")
+        # 新建/覆盖一眼要能分出来:before 是 None 就是凭空建的
+        text += f"  ({'新建' if before is None else _fmt_size(before)} -> {_fmt_size(after)})"
+    elif item.get("mode") == "delete":
+        text += f"  (原 {_fmt_size(item.get('before'))})"
+    return text
+
+
+@command(
+    "/ops",
+    "查看 AI 在本会话动过哪些文件(操作审计,含子 agent;只覆盖文件读写删,不含网络/VM/容器)",
+    usage=(
+        "/ops               最近 50 条(时间正序)\n"
+        "/ops <条数>         看最近这么多条,如 /ops 200\n"
+        "/ops <路径片段>     只看动过含这个片段的路径的记录,如 /ops reports/\n"
+        "/ops all            全部记录(可能很长)"
+    ),
+    hidden_from_model=True,
+)
+def cmd_ops(c: Context) -> str:
+    sid = current_session_id()
+    args = (c.args or "").strip()
+    limit = DEFAULT_LIMIT
+    frag = ""
+    if args.lower() == "all":
+        limit = 0
+    elif args.isdigit():
+        limit = int(args)
+    else:
+        frag = args
+
+    entries = ops.read_entries(sid)
+    total = len(entries)
+    if frag:
+        entries = [e for e in entries
+                   if any(frag in it.get("p", "") for it in e.get("paths", []))]
+
+    if not entries:
+        scope = f"(含「{frag}」的)" if frag else ""
+        return (f"本会话还没有 AI 动文件的记录{scope}。\n"
+                f"日志位置:{ops.ops_file(sid)}")
+
+    shown = entries if limit == 0 else entries[-limit:]
+    lines = [f"共 {total} 条,显示最近 {len(shown)} 条(时间正序)。"
+             f"日志位置:{ops.ops_file(sid)}", ""]
+    for e in shown:
+        head = f"{e.get('ts', '?')}  {e.get('who', '?'):<5}  {e.get('tool', '?')}"
+        if not e.get("ok", True):
+            head += f"  失败:{e.get('err', '')}"
+        lines.append(head)
+        for it in e.get("paths", []):
+            lines.append(f"    {_fmt_path(it)}")
+    return "\n".join(lines)

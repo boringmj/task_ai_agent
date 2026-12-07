@@ -23,6 +23,7 @@ from .. import prompts
 
 _COMMANDS: dict[str, tuple] = {}      # 主名 -> (函数, 描述, 给模型的时机, 用法)
 _ALIASES: dict[str, str] = {}         # 别名 -> 主名
+_MODEL_HIDDEN: set[str] = set()       # 不进模型提示词的指令(见 command 的 hidden_from_model)
 
 
 @dataclass
@@ -42,7 +43,8 @@ class Context:
 
 
 def command(name: str, description: str, *, usage: str,
-            hint: str = "", aliases: tuple[str, ...] = ()):
+            hint: str = "", aliases: tuple[str, ...] = (),
+            hidden_from_model: bool = False):
     """把一个函数登记成终端指令。
 
     name        以 / 开头
@@ -58,6 +60,10 @@ def command(name: str, description: str, *, usage: str,
                 这种话对用户毫无意义(`/help` 里显示"建议用它"只会让人困惑),
                 所以两者必须分开。留空则退回用 description。
     aliases     等价的名字(如 /new 作为 /reset 的旧名)
+    hidden_from_model  这条指令**不进模型的系统提示词**(用户照常能在 /help 里看到、照常能敲)。
+                给"模型知道它存在反而坏事"的指令用:比如审计 /ops 是用户自己核对用的,
+                模型明知道有一本账在记,行为就可能开始"演给账本看";何况它也够不到那份账
+                (记在工作区外),知道了除了分心没有别的用处。
     """
     def decorate(fn):
         if not name.startswith("/"):
@@ -67,6 +73,8 @@ def command(name: str, description: str, *, usage: str,
         if not (usage or "").strip():
             raise RuntimeError(f"指令 {name} 没写 usage —— 用法是必填的,见本函数说明")
         _COMMANDS[name] = (fn, description, hint, usage.strip())
+        if hidden_from_model:
+            _MODEL_HIDDEN.add(name)
         for alias in aliases:
             if alias in _ALIASES or alias in _COMMANDS:
                 raise RuntimeError(f"指令别名重复:{alias}")
@@ -163,6 +171,8 @@ def system_message() -> str:
     """
     lines = []
     for name, desc, hint, aliases, _usage in all_commands():
+        if name in _MODEL_HIDDEN:
+            continue        # 用户私有的指令(如 /ops 审计):知道的人越少越好,模型也不例外
         suffix = f"(也可写成 {'、'.join(aliases.split('、'))})" if aliases else ""
         # description 是**公共信息** —— 用户和模型都该知道这条指令是做什么的;
         # hint 才是额外给模型的"什么场合值得建议用户用"。两者不是互斥的两半,

@@ -94,6 +94,7 @@ agent/                  agent 本体(包)
   ctx.py                每个 agent 自己的状态(ContextVar 隔离)+ 权限范围 FsGrant
   core.py               路径、常量、模型客户端、容器与工作区
   session.py            会话持久化(逐行追加的 .jsonl)
+  ops.py                操作审计:AI 动过哪些文件,记进 sessions/<会话>/ops.jsonl
   tasks.py              子 agent:派活、挂起、验收、用量累加
   skills.py             技能发现与三级加载
   prompts.py            提示词装载(变量替换不做 str.format)
@@ -189,6 +190,7 @@ sessions/               会话数据:对话历史 + 每会话一块虚拟机磁�
 | --- | --- |
 | `/help [指令]` | 列出全部指令;带名字看那一条的详细用法 |
 | `/tokens` | 上下文占用、本轮用量、本会话累计(含缓存命中) |
+| `/ops [条数\|路径片段\|all]` | 操作审计:本会话里 AI(含子 agent)动过哪些文件、成功与否。只记文件的读写删移(grep/find 这类批量遍历不记);账在 `sessions/<会话>/ops.jsonl`,工作区外,模型够不到。**这条指令不进模型的提示词** —— 它是用户自己核对用的 |
 | `/subtasks [任务号] [enter\|kill\|log\|all\|off]` | 看子 agent 在干什么 / 接管它 / 叫停它 |
 | `/sessions` | 列出这个工作区的全部会话:标题、最后使用时间、当前是哪个 |
 | `/switch [会话id\|new]` | 切换会话(连带换它自己的虚拟机磁盘) |

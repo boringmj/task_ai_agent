@@ -123,8 +123,15 @@ def test_the_args_are_what_was_actually_typed():
 
 def test_the_prompt_list_mentions_every_command():
     """给模型看的那份清单是**自动生成**的 —— 漏一条就会出现"提示词里有、实际没有"
-    的假指令(以前要改两处,漏一处就是这样)。"""
-    from agent.commands import system_message
+    的假指令(以前要改两处,漏一处就是这样)。
+
+    例外是 hidden_from_model 的指令(/ops 这类用户私有的):它们**必须**不出现在
+    清单里 —— 那是它们存在的全部意义,所以这里反向断言,不能只放行跳过。
+    """
+    from agent.commands import system_message, _MODEL_HIDDEN
     text = system_message()
     for name, *_ in all_commands():
-        assert name in text, f"提示词里没有 {name}"
+        if name in _MODEL_HIDDEN:
+            assert name not in text, f"{name} 声明了不给模型看,却出现在提示词里"
+        else:
+            assert name in text, f"提示词里没有 {name}"
