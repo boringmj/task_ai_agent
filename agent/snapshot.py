@@ -11,14 +11,24 @@
 放会话目录里还有一层附带的安全收益:它在工作区之外,agent 的文件工具够不到 ——
 钩子逃逸那条已知风险(写 .git/ 里的钩子让宿主 git 执行)因此天然失效。
 
-**口径**:
+**口径:一轮一对,轮前基线 + 轮后状态**。这是归因的关键:
+
+- 本轮第一次**真要动文件**时(registry.dispatch 在**执行之前**调 pre_turn),
+  拍一张 `before:` —— 它记的是 AI 动手之前工作区长什么样;
+- 轮结束(loop.run 的收尾)拍一张 `after:` —— AI 这一轮到底碰了哪些文件,就是
+  这两张之间的 diff。`/snap <after 的号>` 只列这批文件,恢复命令也只动这批文件;
+- 没有 before: 的话,第一笔写会和整个仓库现状混进同一张快照,事后 diff 出来是
+  "全仓库都是 AI 新增的",回滚时分不清哪些是自己的 —— 这个坑必须用基线堵住;
+- 轮与轮之间你手改的内容,被下一次 `before:` 收走,不会算在 AI 头上(它记在
+  基线里,而基线不是 AI 的改动);退出时再兜一张 `exit:`(后台子 agent 的收尾
+  改动可能没人触发过快照)。
 - **门控**:只有本轮 AI 真的动过(或尝试动过)文件才拍(见 ctx.file_ops_this_turn
-  —— 纯聊天的轮不该为快照去扫整个工作区)。两路置位:ops 账里出现写/删/还原,
-  或调了不走声明的写类工具族(容器/git/download/vm_pull,见 registry 的
-  _MAY_WRITE_WORKSPACE)。外部改动(用户手改、别的进程写的)不受门控保护 ——
-  它们会顺带收进**下一个** AI 编辑轮的快照,退出时再兜一张;
-- 每轮结束(loop.run 的收尾)拍一次,空改动不拍。add -A 是累积的:哪次没抢到锁
-  被跳过,下一张会把漏掉的内容一并收进来,不会丢东西 —— 只会晚一点;
+  —— 纯聊天的轮不该为快照去扫整个工作区),判据在 registry._arms_snapshot:
+  声明了写/删/还原的工具,以及不走声明的写类工具族(容器/git/download/vm_pull)。
+  外部改动(用户手改、别的进程写的)不单独触发快照 —— 它们会顺带收进**下一个**
+  AI 编辑轮的 before:,或退出时那张;
+- 空改动不拍(状态和上一张一样,上一张就是现成的基线/现状)。add -A 是累积的:
+  哪次没抢到锁被跳过,下一张会把漏掉的内容一并收进来,不会丢东西 —— 只会晚一点;
 - 排除项沿用 git.py 的 GIT_EXCLUDE,再加两条:**.git/**(工作区指向用户项目时,
   那是用户仓库的元数据,不该被复制进快照)和 **.env**(密钥文件 —— 工具层
   FS_DENY_READ 拦着 agent 不许读,快照层也不该背一份密钥);
@@ -29,7 +39,8 @@
 - 快照失败不打断对话,但会在终端提一行(同一原因只提一次)—— 安全网破了得让
   用户知道,不能让他以为网还在。
 
-**提交信息**:auto: <时间> / <会话id> —— 纯机器口径,翻 git log 一眼能认出来。
+**提交信息**:before: / after: / exit: + <时间> / <会话id> —— 纯机器口径,
+翻 git log 一眼能认出来谁是什么。
 """
 from __future__ import annotations
 
@@ -51,6 +62,7 @@ _LOCK = threading.Lock()        # 同进程里几个 agent 线程都可能来拍
 _READY: set[str] = set()        # 哪些会话的仓库已建好(免得每轮都 rev-parse 验一遍)
 _WARNED: set[str] = set()       # 提示过一次的原因(同一原因不刷屏)
 _CAPPED: set[str] = set()      # 体积超过上限、已停拍的会话(见 _check_size)
+_BASE_WAIT = 10.0               # 轮前基线抢锁最多等多久(它不能跳过:跳了本轮归因就脏了)
 
 
 def shadow_dir(sid: str) -> Path:
@@ -144,11 +156,73 @@ def _check_size(shadow: Path, sid: str) -> None:
               f"清理旧会话,或用 AUTO_SNAPSHOT_MAX_MB 调整上限。")
 
 
+def _commit(shadow: Path, sid: str, label: str, establish: bool = False) -> bool:
+    """把工作区现状收进一张快照:add -A,有变化才提交。返回是否真的提交了。
+
+    没有变化就不造空提交(空快照只会把清单灌成噪音);上一张的状态就是现在的状态,
+    拿它当基线同样成立。**例外是 establish**:仓库还没有任何提交时,哪怕工作区是空的
+    也要拍一张空基线 —— 否则第一张就成了 after:,整棵树都被算成 AI 新增的,
+    而真正的"AI 改了什么"就没了参照物。
+    """
+    _git(shadow, "add", "-A")
+    changed = bool(_git(shadow, "status", "--porcelain").stdout.strip())
+    if not changed:
+        head = _git(shadow, "rev-parse", "--verify", "-q", "HEAD")
+        if not (establish and head.returncode != 0):
+            return False
+    stamp = datetime.now().isoformat(timespec="seconds")
+    extra = [] if changed else ["--allow-empty"]
+    result = _git(shadow, "commit", *extra, "-m", f"{label}: {stamp} / {sid}")
+    if result.returncode != 0:
+        _note(f"快照提交失败:{(result.stderr or result.stdout).strip()[:200]}")
+        return False
+    # 只有真拍了快照才量体积 —— 没改动的轮不用为闸门多起一个 git 进程
+    _check_size(shadow, sid)
+    return True
+
+
+def pre_turn() -> None:
+    """本轮第一次要动文件时调 —— dispatch 在工具**执行之前**调,拍轮前基线(before:)。
+
+    **为什么非有不可**:第一笔写如果和仓库的现状混进同一张快照,事后 diff 出来是
+    "全仓库都是 AI 新增的";用户想回滚这一轮,根本分不清哪些是自己本来就有的。
+    有了 before: 这一张,同一轮的 after: 与它做 diff,剩下的才是 AI 真正碰过的
+    文件;两次 AI 编辑之间你手改的内容,被下一次 before: 收走,不会算在 AI 头上。
+
+    一轮只拍一次(同一轮的连续写共用同一个基线)。失败只提示,不影响工具执行 ——
+    但那意味着这一轮的 diff 可能混进外部改动,提示里会说清。
+    """
+    if not _env_flag("AUTO_SNAPSHOT"):
+        return
+    me = ctx.current()
+    if me.snapshot_before_taken:
+        return
+    me.snapshot_before_taken = True     # 先置位:这一轮不再重试(写失败/没 git 都一样)
+    if shutil.which("git") is None:
+        return                          # 提示交给 end_of_turn 统一说一次
+    if not _LOCK.acquire(timeout=_BASE_WAIT):
+        _note("快照锁被占住,这一轮的轮前基线没拍成 —— 本轮的改动可能和外部改动混在"
+              "同一张 after: 里,恢复前先核对文件清单。")
+        return
+    try:
+        sid = ops.session_id()
+        if sid in _CAPPED:
+            return
+        shadow = shadow_dir(sid)
+        _ensure(shadow, sid)
+        _commit(shadow, sid, "before", establish=True)
+    except Exception as exc:            # noqa: BLE001 - 安全网破了不能带倒工具
+        _note(f"轮前快照失败:{type(exc).__name__}: {exc}")
+    finally:
+        _LOCK.release()
+
+
 def end_of_turn(force: bool = False) -> None:
-    """一轮结束时调(见 loop.run 的包装)。任何失败都不影响对话。
+    """一轮结束时调(见 loop.run 的包装),拍轮后状态(after:)。任何失败都不影响对话。
 
     force=True 绕过门控,退出收尾用:后台子 agent 可能在主 agent 最后一轮之后
-    还改过文件,它的改动没人触发过主会话的快照,退出时值得补一张。
+    还改过文件,它的改动没人触发过主会话的快照,退出时值得补一张(记成 exit:,
+    表示它是兜底的混合状态,不是某一轮的界面)。
     """
     if not _env_flag("AUTO_SNAPSHOT"):
         return
@@ -165,16 +239,7 @@ def end_of_turn(force: bool = False) -> None:
             return
         shadow = shadow_dir(sid)
         _ensure(shadow, sid)
-        _git(shadow, "add", "-A")
-        if not _git(shadow, "status", "--porcelain").stdout.strip():
-            return      # 这轮什么都没变,不造一张空快照
-        stamp = datetime.now().isoformat(timespec="seconds")
-        result = _git(shadow, "commit", "-m", f"auto: {stamp} / {sid}")
-        if result.returncode != 0:
-            _note(f"快照提交失败:{(result.stderr or result.stdout).strip()[:200]}")
-        else:
-            # 只有真拍了快照才量体积 —— 没改动的轮不用为闸门多起一个 git 进程
-            _check_size(shadow, sid)
+        _commit(shadow, sid, "exit" if force else "after")
     except Exception as exc:        # noqa: BLE001 - 安全网破了不能带倒主流程
         _note(f"快照失败:{type(exc).__name__}: {exc}")
     finally:

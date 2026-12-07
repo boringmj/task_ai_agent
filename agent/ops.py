@@ -10,7 +10,7 @@ sessions/<会话>/ 下,在工作区之外,模型的文件工具(safe_path 卡 RO
 **口径**:只记**碰了具体文件**的调用 —— 明确读一个文件(read_file)、写、删/移、还原。
 grep / find / list 这类批量遍历**不记**:一次搜索就是几百条路径,记下来只会把真正的
 改动淹没掉。网络、VM、容器也不记 —— 它们不改工作区文件;容器里跑的脚本写的文件,
-将来由每轮 git 快照兜底(那是这个功能的第二步,不在本模块)。
+由每轮快照兜底(见 agent/snapshot.py,那一层按树拍,不看声明)。
 
 **这里只覆盖「声明过 touches 的工具调用」**。所以配套有一条启动体检(见 registry 的
 _check_file_tools_declare_touches):fs / trash / memory 三个模块里的工具必须声明
@@ -131,10 +131,8 @@ def begin(name: str, spec: tuple | None, args: dict) -> _Call | None:
                 entries.append(item)
         if not entries:
             return None
-        # 快照的门控:这一轮 AI 真的动过(或尝试动过)文件 —— 读不算,纯聊天轮
-        # 不该为快照去扫整个工作区(见 snapshot.end_of_turn)。
-        if any(item["mode"] in ("write", "delete", "restore") for item in entries):
-            me.file_ops_this_turn = True
+        # 快照的门控不在这儿置位 —— 那件事在 registry.dispatch 里做(声明了写/删/
+        # 还原的工具和写类工具族都走同一条判据,见 _arms_snapshot)。这里只管记账。
         return _Call(session_id(), me.task_id or "main", name, entries)
     except Exception:  # noqa: BLE001 - 审计是旁路,记账失败只等于这笔没记
         return None

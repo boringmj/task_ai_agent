@@ -1,4 +1,4 @@
-"""每轮快照:影子 git 仓库在会话目录里,每轮结束自动拍一张。
+"""每轮快照:影子 git 仓库在会话目录里,每轮拍一对(轮前基线 before + 轮后 after)。
 
 快照是**真起 git 子进程**的(不是 mock)—— mock git 等于测了个假的:排除项、
 空改动不拍、累积补拍这些全靠 git 自己的行为,值得为它们付这点测试时间。
@@ -53,7 +53,7 @@ def _files(sid: str) -> list[str]:
 
 
 def test_first_turn_creates_the_shadow_repo(monkeypatch):
-    """第一次拍:仓库建出来,工作区内容全部入镜,提交信息是机器口径。"""
+    """第一次拍:仓库建出来,工作区内容全部入镜,提交信息是机器口径(before/after/exit)。"""
     (WS / "docs").mkdir(exist_ok=True)
     (WS / "docs" / "a.md").write_text("第一份内容", encoding="utf-8")
     sid = _snap(monkeypatch)
@@ -61,7 +61,7 @@ def test_first_turn_creates_the_shadow_repo(monkeypatch):
     assert (snapshot.shadow_dir(sid) / "HEAD").is_file()
     assert "docs/a.md" in _files(sid)
     log = snapshot.run_git(sid, "log", "-1", "--pretty=format:%s").stdout
-    assert log.startswith("auto: ")
+    assert log.split(":", 1)[0] in ("before", "after", "exit")
 
 
 def test_no_change_no_empty_snapshot(monkeypatch):
@@ -107,7 +107,7 @@ def test_secrets_and_user_repo_metadata_never_enter_snapshots(monkeypatch):
 
 
 def test_loop_run_snapshots_at_turn_end(model, monkeypatch):
-    """走真的循环:一轮里模型写了文件,收尾就有一张包含它的快照(不需要谁记得调)。"""
+    """走真的循环:一轮里模型写了文件,就拍一对 —— 动手前的 before 和收尾的 after。"""
     monkeypatch.setenv("AUTO_SNAPSHOT", "1")
     sid = session.current_session_id()
     globals()["SID"] = sid
@@ -121,8 +121,11 @@ def test_loop_run_snapshots_at_turn_end(model, monkeypatch):
     with use(AgentCtx(role="main")):
         loop.run("写一个文件", [{"role": "system", "content": "x"}])
 
-    assert _count(sid) == before + 1
+    assert _count(sid) == before + 2, "一轮一对:轮前基线 + 轮后状态"
     assert "snap_from_loop.md" in _files(sid)
+    subjects = snapshot.run_git(sid, "log", "-2", "--pretty=format:%s").stdout.splitlines()
+    assert subjects[0].startswith("after: ")
+    assert subjects[1].startswith("before: ")
 
 
 def test_error_returns_still_snapshot(model, monkeypatch):
@@ -150,7 +153,7 @@ def test_error_returns_still_snapshot(model, monkeypatch):
     with use(AgentCtx(role="main")):
         loop.run("做点什么", [{"role": "system", "content": "x"}])
 
-    assert _count(sid) == before + 1
+    assert _count(sid) == before + 2, "半截改动也值得一对:before 有,after 也得有"
     assert "half.md" in _files(sid)
 
 
@@ -187,6 +190,109 @@ def test_external_changes_ride_the_next_ai_turn(model, monkeypatch):
     files = _files("gate-external")
     assert "ai_edit.md" in files
     assert "hand_edit.txt" in files, "外部改动该被 AI 编辑轮顺带收进来"
+
+
+def test_the_first_edit_does_not_claim_the_whole_repo(model, monkeypatch):
+    """第一次编辑也不能把工作区原有内容算成 AI 的:一轮只有 after 相对 before 的那点 diff。"""
+    monkeypatch.setenv("AUTO_SNAPSHOT", "1")
+    monkeypatch.setattr("agent.session.current_session_id", lambda: "blame-first-edit")
+    sid = "blame-first-edit"
+    (WS / "existing.md").write_text("本来就有", encoding="utf-8")
+    (WS / "src").mkdir(exist_ok=True)
+    (WS / "src" / "old.py").write_text("旧的", encoding="utf-8")
+
+    model.set(
+        ("写", [model.call("write_file", path="ai_new.md", content="AI 的")], ""),
+        ("好", [], ""),
+    )
+    with use(AgentCtx(role="main")):
+        loop.run("写一个文件", [{"role": "system", "content": "x"}])
+
+    names = snapshot.run_git(sid, "diff", "--name-only", "HEAD~1", "HEAD").stdout.split()
+    assert names == ["ai_new.md"], f"这一轮只该有 AI 碰过的文件,却带上了:{names}"
+    subjects = snapshot.run_git(sid, "log", "-2", "--pretty=format:%s").stdout.splitlines()
+    assert subjects[0].startswith("after: ")
+    assert subjects[1].startswith("before: "), "第一张必须是 AI 动手之前的基线"
+
+
+def test_human_edits_between_turns_land_in_the_baseline(model, monkeypatch):
+    """两次 AI 编辑之间你手改的内容,被下一轮的 before: 收走 —— 不算在 AI 头上。"""
+    monkeypatch.setenv("AUTO_SNAPSHOT", "1")
+    monkeypatch.setattr("agent.session.current_session_id", lambda: "blame-hand-edit")
+    sid = "blame-hand-edit"
+
+    model.set(
+        ("写 a", [model.call("write_file", path="a_ai.md", content="A")], ""),
+        ("完", [], ""),
+    )
+    with use(AgentCtx(role="main")):
+        loop.run("第一步", [{"role": "system", "content": "x"}])
+
+    (WS / "hand.md").write_text("用户手改", encoding="utf-8")     # 轮与轮之间的人为改动
+
+    model.set(
+        ("写 b", [model.call("write_file", path="b_ai.md", content="B")], ""),
+        ("完", [], ""),
+    )
+    with use(AgentCtx(role="main")):
+        loop.run("第二步", [{"role": "system", "content": "x"}])
+
+    names = snapshot.run_git(sid, "diff", "--name-only", "HEAD~1", "HEAD").stdout.split()
+    assert names == ["b_ai.md"], f"AI 这一轮只碰了 b_ai.md,不该带上人为改动:{names}"
+    baseline = snapshot.run_git(
+        sid, "show", "--name-only", "--pretty=format:", "HEAD~1").stdout.split()
+    assert "hand.md" in baseline, "人为改动该落在轮前基线里,而不是 AI 的 after 里"
+
+
+def test_restore_advice_only_touches_the_turns_files(model, monkeypatch):
+    """恢复命令只圈定这一轮碰过的文件 —— 绝不出现 `-- .` 那种全仓库回滚。"""
+    monkeypatch.setenv("AUTO_SNAPSHOT", "1")
+    monkeypatch.setattr("agent.session.current_session_id", lambda: "scoped-restore")
+    # 指令层是 import 时绑定的,得单独换(和 test_snap_command_on_a_fresh_session 同理)
+    monkeypatch.setattr("agent.commands.snap.current_session_id", lambda: "scoped-restore")
+    sid = "scoped-restore"
+    (WS / "untouched.md").write_text("别碰我", encoding="utf-8")
+    (WS / "existing.md").write_text("原有内容", encoding="utf-8")
+
+    model.set(
+        ("改一个、建一个", [
+            model.call("write_file", path="existing.md", content="AI 改过的", overwrite=True),
+            model.call("write_file", path="ai_new.md", content="AI 新建的"),
+        ], ""),
+        ("完", [], ""),
+    )
+    with use(AgentCtx(role="main")):
+        loop.run("写", [{"role": "system", "content": "x"}])
+
+    head = snapshot.run_git(sid, "rev-parse", "--short", "HEAD").stdout.strip()
+    out = dispatch_command(f"/snap {head}", Context(messages=[]))
+    assert "restore --source=" in out, "改过的已有文件要能恢复到基线那一版"
+    assert '"existing.md"' in out
+    assert "git" in out and " rm -- " in out, "新建的文件只能用 rm 撤"
+    assert '"ai_new.md"' in out
+    assert " -- ." not in out, "不能给全仓库回滚的命令"
+    assert "untouched.md" not in out, "没被 AI 碰过的文件不该出现在恢复清单里"
+
+
+def test_snap_of_the_baseline_says_it_is_not_the_ai_change(model, monkeypatch):
+    """根快照是轮前基线:要明说它不是 AI 的改动,也不给恢复命令。"""
+    monkeypatch.setenv("AUTO_SNAPSHOT", "1")
+    monkeypatch.setattr("agent.session.current_session_id", lambda: "baseline-view")
+    monkeypatch.setattr("agent.commands.snap.current_session_id", lambda: "baseline-view")
+    sid = "baseline-view"
+
+    model.set(
+        ("写", [model.call("write_file", path="one.md", content="x")], ""),
+        ("完", [], ""),
+    )
+    with use(AgentCtx(role="main")):
+        loop.run("写", [{"role": "system", "content": "x"}])
+
+    root = snapshot.run_git(sid, "rev-list", "--max-parents=0", "HEAD").stdout.strip()
+    out = dispatch_command(f"/snap {root}", Context(messages=[]))
+    assert "基线" in out
+    assert "before:" in out
+    assert "restore --source" not in out, "基线不是让人回滚的目标"
 
 
 def test_only_writes_trip_the_gate():
@@ -282,11 +388,12 @@ def test_snap_command_lists_and_inspects(monkeypatch):
     head = snapshot.run_git(sid, "rev-parse", "--short", "HEAD").stdout.strip()
 
     out = dispatch_command("/snap", Context(messages=[]))
-    assert "auto:" in out and str(snapshot.shadow_dir(sid)) in out
+    assert "exit:" in out and str(snapshot.shadow_dir(sid)) in out
 
     one = dispatch_command(f"/snap {head}", Context(messages=[]))
     assert "manual.md" in one, "单张视图里要能看到那张快照改的文件"
     assert "restore --source" in one, "恢复用的现成命令要打出来"
+    assert " -- ." not in one, "不能出现全仓库回滚的命令"
 
     # 快照之后的外部改动(用户手写、别的进程写的)—— /snap diff 现形
     (WS / "outside.txt").write_text("快照之后冒出来的", encoding="utf-8")

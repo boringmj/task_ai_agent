@@ -106,10 +106,35 @@ _TASK_GRANTS = {
 }
 
 # 可能改工作区文件、但**不走 touches 声明**的工具(容器里的代码、git rm/mv/checkout
-# 改写的工作区、下载落盘、vm_pull 拉回来的文件)。快照门控靠"本轮动过文件"判断
-# (见 ctx.file_ops_this_turn / snapshot.end_of_turn),这些不在这儿登记的话,
-# 纯容器轮 / 纯 git 轮就永远不会被快照收进去。新增这类工具时**有意**把名字加进来。
+# 改写的工作区、下载落盘、vm_pull 拉回来的文件)。快照的门控和轮前基线都靠
+# "本轮会不会动文件"判断(见 _arms_snapshot / snapshot.pre_turn),这些不在这儿
+# 登记的话,纯容器轮 / 纯 git 轮就永远不会被快照收进去。新增这类工具时**有意**加进来。
 _MAY_WRITE_WORKSPACE = ("run_python", "run_command", "git", "download", "vm_pull")
+
+# 会改工作区文件的动作。read/scan 不算 —— 读不触发快照。
+_WRITE_MODES = ("write", "delete", "restore")
+
+
+def _arms_snapshot(name: str) -> bool:
+    """这次调用会不会**改**工作区:声明过的写/删/还原,或不走声明的写类工具族。"""
+    if name in _MAY_WRITE_WORKSPACE:
+        return True
+    return any(mode in _WRITE_MODES for _arg, mode in _TOOL_TOUCHES.get(name, ()))
+
+
+def _arm_snapshot() -> None:
+    """给这一轮的门控置位,并在工具**执行之前**拍一张轮前基线。
+
+    基线为什么必须在执行前拍:第一笔写要是和仓库现状混进同一张快照,事后 diff
+    出来就是"全仓库都是 AI 新增的"—— 回滚时分不清哪些是自己的(见 snapshot.pre_turn)。
+    延迟导入 snapshot:它反过来依赖 tools.git,顶层导入会绕成环。
+    """
+    ctx.current().file_ops_this_turn = True
+    try:
+        from .. import snapshot
+        snapshot.pre_turn()
+    except Exception:  # noqa: BLE001 - 安全网自己出问题不能带倒工具
+        pass
 
 
 def _grant_denied(name: str, c) -> str:
@@ -210,9 +235,10 @@ def dispatch(name: str, arguments: str) -> str:
     if denied:
         return f"错误:{denied}"
 
-    # 门控置位要在**执行前**:失败了也可能已经写了一半,那一半正是需要快照的时候。
-    if name in _MAY_WRITE_WORKSPACE:
-        me.file_ops_this_turn = True
+    # 快照的「开工」要在**执行前**:先拍轮前基线,且失败时也可能已经写了一半 ——
+    # 那一半正是需要快照的时候。判据见 _arms_snapshot。
+    if _arms_snapshot(name):
+        _arm_snapshot()
 
     # 审计在**授权通过之后、执行之前**开账:被拒的调用什么都没碰,不记;
     # 失败的调用照记 —— 报错前可能已经动了一半,那正是要查的时候。
