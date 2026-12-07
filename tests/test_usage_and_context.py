@@ -256,6 +256,34 @@ def test_reasoning_can_be_hidden_behind_a_hint(monkeypatch, spoken):
     assert reasoning == "这是很长的内心独白"
 
 
+def test_reasoning_from_an_alternate_field_is_still_read(monkeypatch, spoken):
+    """有的网关把思考放在 reasoning / thinking,不是 reasoning_content。"""
+    monkeypatch.setattr(llm, "REASONING_VERBOSE", True)
+    frames = [
+        NS(usage=None, choices=[NS(delta=NS(reasoning="另一种字段", content=None,
+                                            tool_calls=None))]),
+        _chunk(content="好"),
+    ]
+    (content, _calls, reasoning), _ = _stream(frames, monkeypatch, spoken)
+
+    assert reasoning == "另一种字段"
+    assert "另一种字段" in spoken.getvalue()
+    assert content == "好"
+
+
+def test_reasoning_details_arrays_are_joined(monkeypatch, spoken):
+    """OpenRouter 风格的结构化思考:reasoning_details 是一个数组。"""
+    frames = [
+        NS(usage=None, choices=[NS(delta=NS(
+            reasoning_details=[{"type": "reasoning.text", "text": "第一段"},
+                               {"type": "reasoning.text", "text": "第二段"}],
+            content=None, tool_calls=None))]),
+    ]
+    (_content, _calls, reasoning), _ = _stream(frames, monkeypatch, spoken)
+
+    assert reasoning == "第一段第二段"
+
+
 def test_two_parallel_calls_do_not_get_merged_into_one(monkeypatch, spoken):
     (_content, calls, _r), _ = _stream([
         _chunk(tool_calls=[_call(0, id="c1", name="read_file", args='{"path":"a"}')]),

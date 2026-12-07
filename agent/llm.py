@@ -195,6 +195,29 @@ def _chunk_title(obj) -> str:
     return ""
 
 
+def _reasoning_of(delta) -> str:
+    """取这一帧里的思考文本。
+
+    不同网关放的字段名不一样:DeepSeek / vLLM 用 reasoning_content,
+    OpenRouter 风格用 reasoning,结构化时还有 reasoning_details,个别网关用
+    thinking。都认 —— 否则换个网关,思考就静默消失了。
+    """
+    extra = getattr(delta, "model_extra", None) or {}
+    for name in ("reasoning_content", "reasoning", "thinking"):
+        value = getattr(delta, name, None)
+        if value is None:
+            value = extra.get(name)
+        if isinstance(value, str) and value:
+            return value
+    details = getattr(delta, "reasoning_details", None) or extra.get("reasoning_details")
+    if isinstance(details, list):
+        parts = [part.get("text", "") for part in details if isinstance(part, dict)]
+        joined = "".join(p for p in parts if isinstance(p, str))
+        if joined:
+            return joined
+    return ""
+
+
 def _prethink_transcript(messages: list[dict]) -> str:
     """给前置思考器看的一小段最近对话。
 
@@ -295,7 +318,7 @@ def stream_model(messages: list[dict]) -> tuple[str, list[dict], str]:
         if not getattr(chunk, "choices", None):  # 纯用量帧等没有 choices 的 chunk
             continue
         delta = chunk.choices[0].delta
-        rc = getattr(delta, "reasoning_content", None)
+        rc = _reasoning_of(delta)
         if rc:
             reason_parts.append(rc)
             if not reasoning_open:
