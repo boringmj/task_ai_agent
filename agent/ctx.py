@@ -178,6 +178,10 @@ class AgentCtx:
     pending_images: list = field(default_factory=list)
     # 本轮已用掉多少次搜索(配额,每轮开头清零)
     searches_this_turn: int = 0
+    # 本轮 AI 是否动过(或尝试动过)工作区文件 —— 快照的门控(见 snapshot.end_of_turn):
+    # 纯聊天的轮不该为快照去扫整个工作区。由 ops.begin(声明过的写/删)和
+    # registry.dispatch(不走声明的写类工具族)置位,每轮开头在 loop 里清零。
+    file_ops_this_turn: bool = False
     # 最近一次请求的用量:prompt_tokens 就是"这个 agent 现在的上下文有多大"
     last_usage: dict = field(default_factory=dict)
     # 本轮起点快照(见 llm.begin_turn)

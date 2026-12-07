@@ -12,6 +12,11 @@
 钩子逃逸那条已知风险(写 .git/ 里的钩子让宿主 git 执行)因此天然失效。
 
 **口径**:
+- **门控**:只有本轮 AI 真的动过(或尝试动过)文件才拍(见 ctx.file_ops_this_turn
+  —— 纯聊天的轮不该为快照去扫整个工作区)。两路置位:ops 账里出现写/删/还原,
+  或调了不走声明的写类工具族(容器/git/download/vm_pull,见 registry 的
+  _MAY_WRITE_WORKSPACE)。外部改动(用户手改、别的进程写的)不受门控保护 ——
+  它们会顺带收进**下一个** AI 编辑轮的快照,退出时再兜一张;
 - 每轮结束(loop.run 的收尾)拍一次,空改动不拍。add -A 是累积的:哪次没抢到锁
   被跳过,下一张会把漏掉的内容一并收进来,不会丢东西 —— 只会晚一点;
 - 排除项沿用 git.py 的 GIT_EXCLUDE,再加两条:**.git/**(工作区指向用户项目时,
@@ -34,7 +39,7 @@ import threading
 from datetime import datetime
 from pathlib import Path
 
-from . import ops
+from . import ctx, ops
 from .core import ROOT, _env_flag
 from .session import session_dir
 from .tools.git import GIT_EXCLUDE, _git_exec
@@ -139,10 +144,16 @@ def _check_size(shadow: Path, sid: str) -> None:
               f"清理旧会话,或用 AUTO_SNAPSHOT_MAX_MB 调整上限。")
 
 
-def end_of_turn() -> None:
-    """一轮结束时调(见 loop.run 的包装)。任何失败都不影响对话。"""
+def end_of_turn(force: bool = False) -> None:
+    """一轮结束时调(见 loop.run 的包装)。任何失败都不影响对话。
+
+    force=True 绕过门控,退出收尾用:后台子 agent 可能在主 agent 最后一轮之后
+    还改过文件,它的改动没人触发过主会话的快照,退出时值得补一张。
+    """
     if not _env_flag("AUTO_SNAPSHOT"):
         return
+    if not force and not ctx.current().file_ops_this_turn:
+        return      # 门控:这轮 AI 没动过文件,不为快照起 git 扫整个工作区
     if shutil.which("git") is None:
         _note("宿主机没有安装 git,每轮快照未启用;/ops 的操作账不受影响。")
         return

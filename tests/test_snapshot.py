@@ -9,6 +9,7 @@ helpers 默认 AUTO_SNAPSHOT=0,这里的用例自己打开。工作区每个测�
 """
 from __future__ import annotations
 
+import json
 import os
 import shutil
 
@@ -17,6 +18,7 @@ import pytest
 from agent import loop, session, snapshot
 from agent.commands import Context, dispatch as dispatch_command
 from agent.ctx import AgentCtx, use
+from agent.tools import registry
 
 from helpers import WS    # noqa: E402  (conftest 已把 tests/ 放上 sys.path)
 
@@ -26,11 +28,17 @@ SID = None    # 每个用例现取(conftest 先建好测试会话)
 
 
 def _snap(monkeypatch) -> str:
+    """机器层的直通车:force=True 绕过门控。
+
+    这些用例用 Path 直写文件(模拟外部改动),不经 dispatch、不会置位门控 ——
+    它们测的是**门控以下**的机器(建仓/排除/体积闸),所以直达。
+    门控行为本身由下面几个走真循环的用例测。
+    """
     monkeypatch.setenv("AUTO_SNAPSHOT", "1")
     sid = session.current_session_id()
     globals()["SID"] = sid
     with use(AgentCtx(role="main")):
-        snapshot.end_of_turn()
+        snapshot.end_of_turn(force=True)
     return sid
 
 
@@ -63,7 +71,7 @@ def test_no_change_no_empty_snapshot(monkeypatch):
     before = _count(sid)
 
     with use(AgentCtx(role="main")):
-        snapshot.end_of_turn()      # 什么都没变,再拍一次
+        snapshot.end_of_turn(force=True)   # 什么都没变,再拍一次
 
     assert _count(sid) == before
 
@@ -77,7 +85,7 @@ def test_change_makes_a_new_snapshot(monkeypatch):
     (WS / "b.txt").write_text("第二版", encoding="utf-8")
     (WS / "new.txt").write_text("新增", encoding="utf-8")
     with use(AgentCtx(role="main")):
-        snapshot.end_of_turn()
+        snapshot.end_of_turn(force=True)
 
     assert _count(sid) == before + 1
     assert "new.txt" in _files(sid)
@@ -118,19 +126,86 @@ def test_loop_run_snapshots_at_turn_end(model, monkeypatch):
 
 
 def test_error_returns_still_snapshot(model, monkeypatch):
-    """模型调用失败的收场也要拍 —— 半截改动正是最需要留影的时候。"""
+    """模型调用失败的收场也要拍 —— 半截改动正是最需要留影的时候。
+
+    真实剧本:第一步入了一次写文件(门控置位),第二步网络断了 —— 这轮以
+    "调用模型失败"收场,快照照样要把已经落盘的半截改动收进去。
+    """
     monkeypatch.setenv("AUTO_SNAPSHOT", "1")
-    monkeypatch.setattr(loop, "stream_model", lambda messages: (_ for _ in ()).throw(RuntimeError("网络断")))
     sid = session.current_session_id()
     globals()["SID"] = sid
-    (WS / "half.txt").write_text("半截状态", encoding="utf-8")   # 模拟失败前已有的改动
+    snapshot._CAPPED.discard(sid)
+    calls = {"n": 0}
+
+    def fake(messages):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return ("先写文件", [model.call(
+                "write_file", path="half.md", content="半截状态")], "")
+        raise RuntimeError("网络断")
+
+    monkeypatch.setattr(loop, "stream_model", fake)
     before = _count(sid)
 
     with use(AgentCtx(role="main")):
         loop.run("做点什么", [{"role": "system", "content": "x"}])
 
     assert _count(sid) == before + 1
-    assert "half.txt" in _files(sid)
+    assert "half.md" in _files(sid)
+
+
+def test_chat_only_turns_do_not_snapshot(model, monkeypatch):
+    """门控:纯聊天的轮零 git 开销 —— AI 什么都没写,不该扫整个工作区。"""
+    monkeypatch.setenv("AUTO_SNAPSHOT", "1")
+    monkeypatch.setattr("agent.session.current_session_id", lambda: "chat-only-here")
+    model.reply("只是聊聊")
+    with use(AgentCtx(role="main")):
+        loop.run("你好", [{"role": "system", "content": "x"}])
+
+    assert not (snapshot.shadow_dir("chat-only-here") / "HEAD").exists(), \
+        "纯聊天轮不该建仓库、更不该起 git"
+
+
+def test_external_changes_ride_the_next_ai_turn(model, monkeypatch):
+    """门控的代价如实记着:外部改动(用户手改/别的进程写)不入纯聊天轮的快照,
+    顺带收进下一个 AI 编辑轮 —— add -A 是累积的,内容不会丢,只是晚一班。"""
+    monkeypatch.setenv("AUTO_SNAPSHOT", "1")
+    monkeypatch.setattr("agent.session.current_session_id", lambda: "gate-external")
+    (WS / "hand_edit.txt").write_text("用户自己改的", encoding="utf-8")
+    model.reply("只是聊聊")
+    with use(AgentCtx(role="main")):
+        loop.run("你好", [{"role": "system", "content": "x"}])
+    assert not (snapshot.shadow_dir("gate-external") / "HEAD").exists()
+
+    model.set(
+        ("写文件", [model.call("write_file", path="ai_edit.md", content="AI 的改动")], ""),
+        ("完成", [], ""),
+    )
+    with use(AgentCtx(role="main")):
+        loop.run("再写一个", [{"role": "system", "content": "x"}])
+
+    files = _files("gate-external")
+    assert "ai_edit.md" in files
+    assert "hand_edit.txt" in files, "外部改动该被 AI 编辑轮顺带收进来"
+
+
+def test_only_writes_trip_the_gate():
+    """读不置位、写置位 —— 门控的判据是「动过文件」,不是「碰过文件工具」。"""
+    c = AgentCtx(role="main")
+    with use(c):
+        registry.dispatch("read_file", json.dumps({"path": "不存在.txt"}))
+        assert c.file_ops_this_turn is False, "读(哪怕失败)不该触发门控"
+
+        registry.dispatch("write_file", json.dumps({"path": "gated.txt", "content": "x"}))
+        assert c.file_ops_this_turn is True
+
+
+def test_unledgered_write_families_are_registered():
+    """容器/git/download/vm_pull 不走 touches 声明但会改工作区 ——
+    门控漏登记一个,那一族的轮就永远不会被快照收进。"""
+    for name in ("run_python", "run_command", "git", "download", "vm_pull"):
+        assert name in registry._MAY_WRITE_WORKSPACE, \
+            f"{name} 可能改工作区文件,却不在门控的登记里"
 
 
 def test_subagent_snapshots_land_in_its_own_session(monkeypatch):
@@ -138,7 +213,7 @@ def test_subagent_snapshots_land_in_its_own_session(monkeypatch):
     monkeypatch.setenv("AUTO_SNAPSHOT", "1")
     (WS / "from_sub.md").write_text("子 agent 的产出", encoding="utf-8")
     with use(AgentCtx(role="sub", task_id="t5", session="snap-sub-session")):
-        snapshot.end_of_turn()
+        snapshot.end_of_turn(force=True)
 
     files = _files("snap-sub-session")
     assert "from_sub.md" in files
@@ -155,14 +230,14 @@ def test_size_cap_stops_snapshotting_and_says_so(monkeypatch):
     # 3MB 不可压缩内容(os.urandom,zlib 压不动),拍一次就过 1MB 上限
     (WS / "big.bin").write_bytes(os.urandom(3 * 1024 * 1024))
     with use(AgentCtx(role="main")):
-        snapshot.end_of_turn()
+        snapshot.end_of_turn(force=True)
     assert sid in snapshot._CAPPED, "仓库超了上限,该停拍了"
     before = _count(sid)
 
     # 闸落下之后再改文件:不拍、不提交
     (WS / "after_cap.txt").write_text("闸门落下之后", encoding="utf-8")
     with use(AgentCtx(role="main")):
-        snapshot.end_of_turn()
+        snapshot.end_of_turn(force=True)
     assert _count(sid) == before
 
 
@@ -198,11 +273,12 @@ def test_flag_off_means_completely_silent(monkeypatch):
 def test_snap_command_lists_and_inspects(monkeypatch):
     """/snap 列清单、/snap <快照号> 看单张、/snap diff 现形快照之后的改动。"""
     sid = _snap(monkeypatch)                       # 先有一张
-    # 体积闸的用例可能已把这个会话标进 _CAPPED(模块状态跨用例留着),先摘掉再拍
+    # 体积闸的用例可能已把这个会话标进 _CAPPED(模块状态跨用例留着),先摘掉再拍。
+    # force:文件是直写盘的(不经 dispatch),门控不会置位 —— 这里测的是指令层。
     snapshot._CAPPED.discard(sid)
     (WS / "manual.md").write_text("用户自己改的", encoding="utf-8")
     with use(AgentCtx(role="main")):
-        snapshot.end_of_turn()                     # 收进第二张
+        snapshot.end_of_turn(force=True)           # 收进第二张
     head = snapshot.run_git(sid, "rev-parse", "--short", "HEAD").stdout.strip()
 
     out = dispatch_command("/snap", Context(messages=[]))

@@ -131,6 +131,10 @@ def begin(name: str, spec: tuple | None, args: dict) -> _Call | None:
                 entries.append(item)
         if not entries:
             return None
+        # 快照的门控:这一轮 AI 真的动过(或尝试动过)文件 —— 读不算,纯聊天轮
+        # 不该为快照去扫整个工作区(见 snapshot.end_of_turn)。
+        if any(item["mode"] in ("write", "delete", "restore") for item in entries):
+            me.file_ops_this_turn = True
         return _Call(session_id(), me.task_id or "main", name, entries)
     except Exception:  # noqa: BLE001 - 审计是旁路,记账失败只等于这笔没记
         return None

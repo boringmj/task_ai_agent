@@ -105,6 +105,12 @@ _TASK_GRANTS = {
             "如果这个任务确实需要 VM,把它写进报告交由主 agent 决定。"),
 }
 
+# 可能改工作区文件、但**不走 touches 声明**的工具(容器里的代码、git rm/mv/checkout
+# 改写的工作区、下载落盘、vm_pull 拉回来的文件)。快照门控靠"本轮动过文件"判断
+# (见 ctx.file_ops_this_turn / snapshot.end_of_turn),这些不在这儿登记的话,
+# 纯容器轮 / 纯 git 轮就永远不会被快照收进去。新增这类工具时**有意**把名字加进来。
+_MAY_WRITE_WORKSPACE = ("run_python", "run_command", "git", "download", "vm_pull")
+
 
 def _grant_denied(name: str, c) -> str:
     """按任务走的授权检查。返回拒绝理由,没被拒就返回空串。"""
@@ -203,6 +209,10 @@ def dispatch(name: str, arguments: str) -> str:
     denied = _grant_denied(name, me)
     if denied:
         return f"错误:{denied}"
+
+    # 门控置位要在**执行前**:失败了也可能已经写了一半,那一半正是需要快照的时候。
+    if name in _MAY_WRITE_WORKSPACE:
+        me.file_ops_this_turn = True
 
     # 审计在**授权通过之后、执行之前**开账:被拒的调用什么都没碰,不记;
     # 失败的调用照记 —— 报错前可能已经动了一半,那正是要查的时候。

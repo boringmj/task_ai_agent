@@ -250,6 +250,7 @@ def _run_turn(user_input: str | None, messages: list[dict], max_steps: int | Non
     # 搜索配额和待注入图片都按轮重置 —— 而且重置的是**当前 agent** 的那一份
     reset_turn_searches()  # 子 agent 跑自己的循环时,重置的是它自己的配额
     ctx.current().pending_images.clear()  # 避免上一轮的图带到下一轮
+    ctx.current().file_ops_this_turn = False  # 快照门控的轮次起点(见 snapshot.end_of_turn)
     begin_turn()           # 记下用量起点 —— 一轮里每调一次工具就多发一次请求,
                            # 结尾那行统计要把这一轮的全部算进来,不能只看最后一次
 
