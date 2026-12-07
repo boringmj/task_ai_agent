@@ -20,7 +20,7 @@
     --top N           摘要里列前 N 条(默认 25)
 
 依赖 dulwich(不是 git 命令):
-    pip install --target .pylibs dulwich \
+    pip install --target /opt/agent/pylibs dulwich \
         -i https://pypi.tuna.tsinghua.edu.cn/simple
 """
 
@@ -189,7 +189,7 @@ def main(argv=None) -> int:
         from dulwich.repo import Repo
     except ImportError:
         eprint("[!] 缺少 dulwich(容器里没有 git 命令,靠它读对象库):")
-        eprint("    pip install --target .pylibs dulwich "
+        eprint("    pip install --target /opt/agent/pylibs dulwich "
                "-i https://pypi.tuna.tsinghua.edu.cn/simple")
         return 3
 

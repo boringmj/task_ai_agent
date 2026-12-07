@@ -24,11 +24,17 @@ from ..skills import CONTAINER_SKILLS_DIR, SKILLS_DIR
 # ---- 容器执行(Docker 沙箱)相关 ----
 # 安全项全部硬编码在 _docker_run 里,不给 agent 配置入口。
 CONTAINER_IMAGE = os.environ.get("DOCKER_IMAGE", "python:3.11-slim")
-# 容器里 pip 的安装目标与下载缓存。**容器内路径保持不变**(提示词和技能脚本都按
-# /workspace/.pylibs 写),但宿主上它们住在 agent 状态目录里(见 core.PYLIBS_DIR /
-# PIP_CACHE_DIR)—— 工作区是用户的成果树,包和缓存这种实现细节不该混进去。
-PYLIBS_IN_CONTAINER = "/workspace/.pylibs"
-PIP_CACHE_IN_CONTAINER = "/workspace/.pip-cache"
+# 容器里 pip 的安装目标与下载缓存。宿主上它们住在 agent 状态目录里(见
+# core.PYLIBS_DIR / PIP_CACHE_DIR)—— 工作区是用户的成果树,包和缓存这种实现细节
+# 不该混进去。
+#
+# **容器内路径不能放在 /workspace 下**(2026-12-08 实测):/workspace 本身是宿主工作区
+# 的 bind mount,再往它下面挂一层时,Docker 会先在容器里建出挂载点目录;这个"容器里"
+# 的 /workspace/.pylibs 实际上就是宿主工作区里的 .pylibs,于是目录又被建回了用户的
+# 成果树。挂到 /opt/agent 之后,挂载点是建在容器自己的 rootfs 上的,容器一销毁就没了。
+CONTAINER_AGENT_ROOT = "/opt/agent"
+PYLIBS_IN_CONTAINER = f"{CONTAINER_AGENT_ROOT}/pylibs"
+PIP_CACHE_IN_CONTAINER = f"{CONTAINER_AGENT_ROOT}/pip-cache"
 # 宿主路径 -> 容器路径。缓存**必须持久**而不能放 /tmp:容器 /tmp 是 tmpfs,
 # 一销毁缓存就没了 —— 超时重试只能从头下载,大包永远卡在时限上(实测默认 PyPI
 # 下 numpy 要 94s,而容器默认时限是 60s)。
@@ -184,9 +190,10 @@ def _workspace_mounts() -> list[str]:
     不依赖模型配合,也没有"换个法子绕过去"的余地。
 
     **pip 的包库和缓存**是两处例外:容器里所有 agent 都要能装包,所以宿主目录
-    (在 agent 状态目录里,不在工作区)挂到固定的 /workspace/.pylibs 和
-    /workspace/.pip-cache。路径对模型和技能脚本不变,但用户的成果树里不再出现
-    这两个目录。它们原来还兼作"受限子 agent 唯一的可写口子",于是中间产物往里倒
+    (在 agent 状态目录里,不在工作区)挂到固定的 /opt/agent/pylibs 和
+    /opt/agent/pip-cache。**不能挂在 /workspace 下面** —— 那是宿主工作区的挂载点,
+    Docker 为嵌套挂载建目标目录时,目录会直接出现在用户的成果树里(2026-12-08 实测)。
+    这两个目录原来还兼作"受限子 agent 唯一的可写口子",于是中间产物往里倒
     (实测一份 28KB 的 raw.json 和 45 个装好的包混在一起)—— 临时区补上之后,
     那个洞不再是唯一出口了。
     """
@@ -239,10 +246,13 @@ def _docker_run(inner: list[str], timeout: int | None = None) -> str:
         "--pids-limit", str(CONTAINER_PIDS),
         "--tmpfs", "/tmp",
         "-e", "HOME=/tmp",
-        # PYTHONPATH 指向容器的 /workspace/.pylibs:agent 用
-        # `pip install --target /workspace/.pylibs` 装一次就永久保留(宿主目录在 agent
+        # PYTHONPATH 指向容器的 /opt/agent/pylibs:agent 用
+        # `pip install --target /opt/agent/pylibs` 装一次就永久保留(宿主目录在 agent
         # 状态目录里,不随容器销毁),之后每次 run_python 都能 import。
         "-e", f"PYTHONPATH={PYLIBS_IN_CONTAINER}",
+        # 技能脚本要知道同一个位置(它们不一定从 PYTHONPATH 导入,有的会自己
+        # sys.path.insert)。给一个明确的环境变量,脚本就不必把路径写死。
+        "-e", f"AGENT_PYLIBS={PYLIBS_IN_CONTAINER}",
         # pip 的缓存落在宿主盘上(容器销毁后还在)+ 可选的国内镜像(见顶部说明)。
         # 少一次版本检查请求、失败多重试几次 —— 都是为一件事:让安装在时限内跑完。
         "-e", f"PIP_CACHE_DIR={PIP_CACHE_IN_CONTAINER}",
@@ -317,8 +327,8 @@ def _docker_run(inner: list[str], timeout: int | None = None) -> str:
                 "容器只能访问工作区、非 root、无内核特权、资源封顶、超时强杀;"
                 "执行完容器即销毁,不会留下任何东西。"
                 "输出会截断到 1 万字符。**要装库就装进持久目录**:"
-                "`pip install --target /workspace/.pylibs 库名` —— 装一次以后每次都能 import"
-                "(`--user` 会装进容器的临时目录,容器一销毁就没了)。下载缓存也在工作区里,"
+                "`pip install --target /opt/agent/pylibs 库名` —— 装一次以后每次都能 import"
+                "(`--user` 会装进容器的临时目录,容器一销毁就没了)。下载缓存也持久保留,"
                 "超时后重试不必从头下。"
                 "注意路径:容器里的工作区在 /workspace,代码里用相对文件名或 /workspace/... 路径,"
                 "别用文件工具返回的宿主路径(如 D:\\...),那在容器里不存在。",
@@ -352,8 +362,8 @@ def run_python(code: str, timeout: int | None = None) -> str:
                 "装包、查看容器内情况。容器只能访问工作区、非 root、无内核特权、资源封顶、"
                 "超时强杀,执行完即销毁。"
                 "输出截断到 1 万字符。**装 Python 库用**"
-                "`pip install --target /workspace/.pylibs 库名`(不是 `--user`:那是容器里的"
-                "临时目录,容器一销毁就没了)。下载缓存在工作区,超时后重试会更快。"
+                "`pip install --target /opt/agent/pylibs 库名`(不是 `--user`:那是容器里的"
+                "临时目录,容器一销毁就没了)。下载缓存也持久保留,超时后重试会更快。"
                 "注意:命令里访问的工作区之外的路径,是容器自己的文件系统,"
                 "不是你宿主的 —— 它动不了宿主。容器里的工作区在 /workspace,用相对名或 /workspace/... 路径,"
                 "别用宿主路径(如 D:\\...)。",
@@ -363,7 +373,7 @@ def run_python(code: str, timeout: int | None = None) -> str:
                     "command": {
                         "type": "string",
                         "description": "要执行的 shell 命令,例如 'ls -la' 或 "
-                                       "'pip install --target /workspace/.pylibs pandas'",
+                                       "'pip install --target /opt/agent/pylibs pandas'",
                     },
                     "timeout": {
                         "type": "integer",

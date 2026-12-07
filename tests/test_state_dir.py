@@ -42,13 +42,26 @@ def test_the_git_tool_initializes_the_workspace_repo():
 
 
 def test_pip_state_is_mounted_from_the_state_dir():
-    """容器里路径不变(/workspace/.pylibs),但宿主来源在状态目录;工作区不再被塞包目录。"""
-    from agent.tools.container import _workspace_mounts
+    """宿主来源在状态目录,容器挂载点在 /opt/agent 下。
+
+    **挂载点不能放在 /workspace 下**:/workspace 本身是宿主工作区的 bind mount,
+    Docker 为嵌套挂载建目标目录时,目录会直接出现在用户工作区里。2026-12-08 实测:
+    每跑一次容器,工作区就多出 .pylibs 和 .pip-cache,即使内容其实在状态目录。
+    """
+    from agent.tools.container import (
+        PIP_CACHE_IN_CONTAINER,
+        PYLIBS_IN_CONTAINER,
+        _workspace_mounts,
+    )
 
     with use(AgentCtx(role="main")):
         joined = " ".join(_workspace_mounts())
 
-    assert f"{core.PYLIBS_DIR}:/workspace/.pylibs" in joined
-    assert f"{core.PIP_CACHE_DIR}:/workspace/.pip-cache" in joined
+    assert f"{core.PYLIBS_DIR}:{PYLIBS_IN_CONTAINER}" in joined
+    assert f"{core.PIP_CACHE_DIR}:{PIP_CACHE_IN_CONTAINER}" in joined
+    assert not PYLIBS_IN_CONTAINER.startswith("/workspace/"), \
+        "包目录挂到 /workspace 下会让 Docker 把挂载点建进工作区"
+    assert not PIP_CACHE_IN_CONTAINER.startswith("/workspace/"), \
+        "缓存目录挂到 /workspace 下会让 Docker 把挂载点建进工作区"
     assert not (core.ROOT / ".pylibs").exists(), "包库不该再落到工作区"
     assert not (core.ROOT / ".pip-cache").exists(), "pip 缓存不该再落到工作区"

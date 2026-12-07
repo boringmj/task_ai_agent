@@ -264,7 +264,7 @@ def check_deps(meta: dict, known: dict, field: str) -> list[str]:
         if kind == "pip" and _STDLIB is not None and name.replace("-", "_") in _STDLIB:
             problems.append(
                 f"{field} 里的 `pip: {name}` 是**标准库**,不用装、也不该声明 —— "
-                f"宿主查的是 .pylibs 里有没有,标准库不在那儿,所以它会永远报缺"
+                f"宿主查的是 /opt/agent/pylibs 里有没有,标准库不在那儿,所以它会永远报缺"
             )
         if kind == "skill" and name not in known:
             problems.append(f"{field} 里的 `skill: {name}` 没有这个技能(名字写错了?改名了?)")

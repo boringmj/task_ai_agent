@@ -132,7 +132,7 @@ optional:                      # 可选依赖:缺了只是降级
     fallback: 自己用 grep 手工摸依赖,慢一些且容易漏掉循环
 ```
 
-只有 `pip`(容器里 pip 装进 `.pylibs` 的 Python 包)和 `skill`(另一个技能)两种 —— 因为它们
+只有 `pip`(容器里 pip 装进 `/opt/agent/pylibs` 的 Python 包)和 `skill`(另一个技能)两种 —— 因为它们
 能被**确切**回答"装没装"。标准库、基础镜像自带的、npm/composer 那些、VM 里的,一概查不到 ——
 写进正文,别设成字段。
 

@@ -35,7 +35,7 @@ frontmatter 用**标准 YAML**(`yaml.safe_load`),不是自己糊的简版解析�
 **为什么只有这两种依赖**:因为只有它们能被**确切**回答"装没装" —— `skill` 看技能目录
 在不在,`pip` 看容器包仓库里有没有。
 
-`pip` 的**范围要说死**:它查的是「有没有用 `pip --target` 装进 `/workspace/.pylibs`」,
+`pip` 的**范围要说死**:它查的是「有没有用 `pip --target` 装进 `/opt/agent/pylibs`」,
 仅此而已。标准库、基础镜像自带的包(pip / setuptools)、npm / composer 那些、VM 里的东西,
 **一概看不见** —— 声明了它们会永远报缺,硬依赖因此假警报。所以那些写进正文,别设成字段。
 **给不出确定答案的检查,比没有检查更危险。**
@@ -62,10 +62,11 @@ _SKILL_FILE = "SKILL.md"
 # 正文里附带的资源目录,加载时一并告诉模型"还有这些可看"
 _RESOURCE_DIRS = ("scripts", "references", "assets")
 
-# 容器里第三方包的落地位置:agent 用 `pip install --target /workspace/.pylibs <包>` 装,
+# 容器里第三方包的落地位置:agent 用 `pip install --target /opt/agent/pylibs <包>` 装,
 # 容器再把它挂进 PYTHONPATH(见 agent/tools/container.py)。所以**宿主这边扫一眼这个目录**,
 # 就知道容器里装没装 —— 不必真起一个容器去问。宿主的真实位置在 agent 状态目录里
-# (core.PYLIBS_DIR),不在用户工作区;容器里仍叫 /workspace/.pylibs。
+# (core.PYLIBS_DIR),不在用户工作区;容器里挂到 /opt/agent/pylibs —— 不能挂在
+# /workspace 下,否则 Docker 会把挂载点目录建进用户工作区(见 container.py)。
 PYLIBS = PYLIBS_DIR
 
 # 一个依赖项能声明的东西。二选一 —— 一个 dep 只说一件事,别混着写。

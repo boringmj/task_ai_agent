@@ -112,8 +112,10 @@ sessions/               会话数据:对话历史 + 操作审计 + 每轮快照 
 ```
 
 **运行状态出工作区,版本历史留在工作区。** 容器的 pip 包库和缓存是 agent 的实现细节,
-放在 `.agent-state/<工作区>/pylibs`、`pip-cache`,挂进容器时仍叫 `/workspace/.pylibs`
-和 `/workspace/.pip-cache`,模型和技能脚本无感;整个状态根可用 `AGENT_STATE_DIR` 搬走。
+放在 `.agent-state/<工作区>/pylibs`、`pip-cache`,挂进容器时叫 `/opt/agent/pylibs`
+和 `/opt/agent/pip-cache`;整个状态根可用 `AGENT_STATE_DIR` 搬走。**容器内挂载点不能放在
+`/workspace` 下** —— `/workspace` 是宿主工作区的 bind mount,Docker 为嵌套挂载建目标目录时,
+会把 `.pylibs`/`.pip-cache` 直接建进用户工作区(2026-12-08 实测并修掉)。
 状态按**工作区**分,不按会话 —— 包库和缓存跨 `/new`、`/switch` 复用,重装一遍没有意义。
 **git 工具用的仍是工作区自己的仓库(`workspace/.git`)** —— 提交属于这个工作区,用户
 (尤其把仓库当根目录时)要能看到、能接着用,另开一个隐藏仓库没有意义。每轮自动快照
@@ -193,7 +195,7 @@ sessions/               会话数据:对话历史 + 操作审计 + 每轮快照 
 | `writing-skills` | 想新增/修改技能,或把一套固定流程沉淀下来复用 | 主 |
 
 技能可以在 frontmatter 里声明 `requires`(硬依赖)和 `optional`(可选依赖),依赖项只认
-`skill`(看技能目录在不在)和 `pip`(看有没有被 `pip --target` 装进 `/workspace/.pylibs`)——
+`skill`(看技能目录在不在)和 `pip`(看有没有被 `pip --target` 装进 `/opt/agent/pylibs`)——
 因为只有这两样能被**确切**回答「装没装」。
 
 ## 终端指令

@@ -133,9 +133,10 @@ STATE_BASE = Path(
 ).resolve()
 STATE_DIR = STATE_BASE / _workspace_key()
 
-# 容器里装的第三方包和 pip 缓存。**宿主位置在状态目录**,但容器里仍挂到
-# /workspace/.pylibs —— 提示词和技能脚本都是按那个容器内路径写的,不能变。
-# 详见 tools/container.py 的 _PERSISTENT_MOUNTS。
+# 容器里装的第三方包和 pip 缓存。**宿主位置在状态目录**,容器里挂到
+# /opt/agent/pylibs 和 /opt/agent/pip-cache。容器内的挂载点**不能在 /workspace 下**:
+# /workspace 是宿主工作区的 bind mount,Docker 建挂载点时会把目录直接建到工作区里
+# (2026-12-08 实测)。详见 tools/container.py 的 _PERSISTENT_MOUNTS。
 PYLIBS_DIR = STATE_DIR / "pylibs"
 PIP_CACHE_DIR = STATE_DIR / "pip-cache"
 # 工作区在容器里的挂载点。集中定义一次 —— 提示词里要告诉模型"容器里这个路径叫什么",

@@ -46,7 +46,7 @@ optional:
 python scripts/scan.py clones/<仓库> --out reports/<仓库>/findings.json
 ```
 
-**缺 pyyaml 要先问用户再装** —— 装法是 `pip install --target .pylibs pyyaml`
+**缺 pyyaml 要先问用户再装** —— 装法是 `pip install --target /opt/agent/pylibs pyyaml`
 (装一次持久保留),但**装包是在动用户的环境**,不该自作主张。把「要装什么、装它做什么」讲清楚,
 由用户决定。**用户不同意时**:没有 pyyaml 规则根本读不出来,**第 2 步的静态扫描整个做不了** ——
 如实说明,不要为了"跑出点东西"去硬凑。

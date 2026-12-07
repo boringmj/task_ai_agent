@@ -161,7 +161,7 @@ def test_the_subagent_is_told_where_its_scratch_is(model):
     prompt = "\n".join(m["content"] for m in t.messages if m.get("role") == "system")
     assert _scope(tid) in prompt, "没告诉它草稿纸在哪儿"
     assert f"/workspace/{_scope(tid)}" in prompt, "容器里同一个位置,不说它就只会写 /tmp"
-    assert ".pylibs" in prompt, "pip 的包目录那条也得说清"
+    assert "/opt/agent/pylibs" in prompt, "pip 的包目录那条也得说清"
 
 
 def test_two_subagents_get_the_same_system_prompt(model):
