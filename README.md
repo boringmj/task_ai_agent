@@ -108,14 +108,15 @@ vmserver.py             guest 里的服务端:执行命令 + 按需代理端口
 vm/                     QEMU 本体与虚拟机镜像(不进版本库)
 workspace/              agent 的工作区(不进版本库)
 sessions/               会话数据:对话历史 + 操作审计 + 每轮快照 + 每会话一块虚拟机磁盘(不进版本库)
-.agent-state/            agent 自己的状态:版本库 + 容器的包库/缓存(不进版本库)
+.agent-state/            agent 的运行状态:容器的 pip 包库/缓存(不进版本库)
 ```
 
-**状态出工作区。** agent 自己的东西不混进用户的成果树:工作区内容的版本库在
-`.agent-state/<工作区>/git`(不碰工作区里可能存在的用户自己的 `.git`,钩子逃逸
-那条风险也随之消失);容器的 pip 包库和缓存在 `.agent-state/<工作区>/pylibs`、
-`pip-cache`,挂进容器时仍叫 `/workspace/.pylibs` 和 `/workspace/.pip-cache`,模型和
-技能脚本无感。整个状态根可用 `AGENT_STATE_DIR` 搬走。
+**运行状态出工作区,版本历史留在工作区。** 容器的 pip 包库和缓存是 agent 的实现细节,
+放在 `.agent-state/<工作区>/pylibs`、`pip-cache`,挂进容器时仍叫 `/workspace/.pylibs`
+和 `/workspace/.pip-cache`,模型和技能脚本无感;整个状态根可用 `AGENT_STATE_DIR` 搬走。
+**git 工具用的仍是工作区自己的仓库(`workspace/.git`)** —— 提交属于这个工作区,用户
+(尤其把仓库当根目录时)要能看到、能接着用,另开一个隐藏仓库没有意义。每轮自动快照
+是例外:它绝不写用户的仓库,影子仓库在会话目录里(见 `/snap`)。
 
 仍是程序管理、且还在工作区里的只有:`clones/`(克隆进来的外部仓库,用到才建)、
 `.agent/memory.md`(长期记忆)、`.trash/`(删除的文件,可还原,删东西时才建)、
@@ -230,7 +231,7 @@ sessions/               会话数据:对话历史 + 操作审计 + 每轮快照 
 | `AUTO_COMPACT_RATIO` | `0.9` | 用到多少就自动压一次 |
 | `MAX_STEPS` | `50` | 主 agent 单轮步数上限 |
 | `AGENT_WORKSPACE` | `workspace` | 工作区目录,必须是项目内的子目录(多实例各自跑不同工作区时设它) |
-| `AGENT_STATE_DIR` | `<项目>/.agent-state` | agent 自己的状态根:版本库、容器 pip 包库/缓存都放这儿(其下按工作区名分子目录)。工作区里不再出现这些目录;旧工作区里遗留的 `.git`/`.pylibs`/`.pip-cache` 不再使用,可手动清理 |
+| `AGENT_STATE_DIR` | `<项目>/.agent-state` | agent 的运行状态根:容器的 pip 包库/缓存放这儿(其下按工作区名分子目录),不再落进工作区。**git 仓库不在这里** —— 它留在工作区的 `.git`,版本历史属于工作区。旧工作区里遗留的 `.pylibs`/`.pip-cache` 不再使用,可手动清理 |
 | `SEARCH_PROVIDER` / `SEARCH_API_KEY` | `deepseek` / 空 | 默认 DeepSeek 官方 Search(用 `DEEPSEEK_API_KEY`,¥5/1000 成功请求)。可换成 `bocha` / `tavily` / `duckduckgo`;`bocha` 和 `tavily` 需要 `SEARCH_API_KEY`,`duckduckgo` 不需要 |
 | `FETCH_PROVIDER` | `deepseek` | 抓取实现。`deepseek` = 官方 Fetch(¥5/1000 成功请求),失败自动回退本地;`local` = 只用本地 httpx + trafilatura |
 | `SEARCH_TIMEOUT` / `DEEPSEEK_FETCH_TIMEOUT` | `20` / `30` | 官方 Search / Fetch 的超时(秒) |
@@ -300,11 +301,9 @@ git 的**钩子**与**过滤器**本质上是「配置文件里写了一条要�
 ③ 宿主侧的 git 执行了那个文件             <- 任意命令,可写到工作区之外
 ```
 
-**agent 自己的仓库已经搬到状态目录**(`.agent-state/<工作区>/git`,工作区之外),文件工具
-够不到它的 hooks/config —— 这条链对**它**已经断了。**剩下的风险在 `clones/` 下的克隆
-仓库**:`git -C clones/x ...` 仍然使用克隆仓库自己的 `.git`,而文件工具能写
-`clones/x/.git/`。另外,如果工作区就是用户自己的项目,那里的 `.git` 同样够得到(我们
-不碰它,但 agent 的文件工具没有禁止写入)。
+工作区里的 `workspace/.git/`(工作区是用户自己的项目时,那就是用户的仓库 —— git 工具
+本来就要用它)以及 `clones/<仓库>/.git/`,都在文件工具和容器的射程内。`is_system_dir`
+只挡**移动和删除**,不挡写入 —— 这是已知边界。
 
 **已经实测复现**(在临时目录里做,payload 只写一个标记文件):放一个 `.git/hooks/pre-commit`,
 再跑 `git commit` —— 钩子执行了,标记文件落在**工作区之外**。命中过的触发点:
@@ -339,12 +338,9 @@ git 的**钩子**与**过滤器**本质上是「配置文件里写了一条要�
 **自查**:怀疑处理外部内容时被注入过,就翻这两处:
 
 ```
-# 1) 钩子:这几个目录里都只该出现 *.sample
-#    新版的 agent 仓库在 .agent-state/<工作区>/git 里(文件工具够不到),
-#    下面第一个是老版本留在工作区的;主风险在克隆仓库。
+# 1) 钩子:这两个目录里都只该出现 *.sample
 workspace/.git/hooks/
 workspace/clones/<仓库>/.git/hooks/
-.agent-state/<工作区>/git/hooks/
 
 # 2) 配置:**必须带 --local**。
 #    不带的话 git 把系统级与用户的 ~/.gitconfig 一起列出来 ——

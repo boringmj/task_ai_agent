@@ -44,9 +44,10 @@ GIT_EXCLUDE = (".agent/", ".trash/", "clones/", "__pycache__/", ".pylibs/", ".tm
 
 
 # ---------------- git:工作区内容的版本管理 ----------------
-# 与项目根的那个仓库无关,也**不是** workspace/.git —— 元数据在 agent 的状态目录
-# (见 core.GIT_DIR),用 --git-dir/--work-tree 操作。这样工作区里即使有用户自己的
-# 仓库也不会被我们碰;工作区里也没有钩子可写(钩子逃逸那条风险随之消失)。
+# 仓库就是 workspace/.git,与项目根的那个仓库无关。工作区是用户自己的项目时,
+# 这里就是他的仓库 —— 这正是 git 工具的本意:版本历史属于工作区,用户能接着用。
+# 代价(工作区里的 .git 可写 → 钩子逃逸)是已知并接受的,见 README「安全边界与已知风险」。
+# 每轮自动快照不走这个仓库:它用会话目录里的影子仓库(见 snapshot.py)。
 
 
 def _git_exec(cmd: list[str]) -> subprocess.CompletedProcess:
@@ -113,7 +114,7 @@ def _git_ensure_exclude() -> None:
 
 
 def _git_ensure_repo() -> None:
-    """确保 agent 自己的版本库(状态目录里)有效,并忽略工作区里的内部目录。
+    """确保工作区是一个有效的仓库,并忽略 agent 自己的内部目录。
 
     不能靠 GIT_DIR 是否存在来判断 —— Windows 上 rmtree 删不掉被锁定的 git 文件,
     可能留下一个"目录还在但仓库已烂"的残骸。必须让 git 验证有效性,无效则清理重建。
@@ -133,7 +134,6 @@ def _git_ensure_repo() -> None:
                 GIT_DIR.rmdir()
             except OSError:
                 pass
-        GIT_DIR.parent.mkdir(parents=True, exist_ok=True)  # 状态目录可能还没建过
         _git_run("init")
         _git_run("config", "user.name", "boringmj")
         _git_run("config", "user.email", "boringmj@github")

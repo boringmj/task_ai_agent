@@ -123,10 +123,10 @@ def _workspace_key() -> str:
     return clean or "workspace"
 
 
-# ---- agent 自己的状态目录:**不放进工作区** ----
-# 工作区是用户的"成果树",agent 的版本库、包缓存、回收站、记忆这些**运行状态**
-# 混进去,用户的备份/打包/git status 都会被污染,同名目录还会被误当成我们的。
-# 所以统一放这儿,和 sessions/ 同一个思路:状态出工作区,工作区只留成果。
+# ---- agent 自己的运行状态目录:**不放进工作区** ----
+# 工作区是用户的"成果树",agent 的实现细节(目前是容器的 pip 包库和缓存)混进去,
+# 用户的备份/打包/git status 都会被污染。所以放这儿,和 sessions/ 同一个思路。
+# 注意:**git 仓库不在这儿** —— 版本历史属于工作区,见下面的 GIT_DIR 说明。
 # 默认 `项目/.agent-state/<工作区>/`;AGENT_STATE_DIR 可整体换位置。
 STATE_BASE = Path(
     os.environ.get("AGENT_STATE_DIR") or (PROJECT_DIR / ".agent-state")
@@ -222,14 +222,15 @@ TRASH_DIR = ROOT / ".trash"
 MEMORY_FILE = ROOT / ".agent" / "memory.md"
 
 # ---- git:工作区内容的版本管理 ----
-# **仓库放在状态目录里**,用 `--git-dir <状态>/git --work-tree <工作区>` 操作。
-# 不建在 workspace/.git 有两个原因:
-#   · 工作区可能(将来)就是用户自己的项目,那里的 .git 是**他的仓库** —— 我们
-#     不能往人家的仓库里 add/commit/switch,更不能改它的 info/exclude;
-#   · 工作区在沙箱里,agent 的文件工具够得到 .git/,写个钩子就能让宿主跑的 git
-#     执行任意命令(见 README 的已知风险)。搬到状态目录后这条路自然断了。
-# 老版本留在 workspace/.git 的仓库**不动它**(分不清是不是用户的),只是不再使用。
-GIT_DIR = STATE_DIR / "git"
+# **仓库就在工作区里**(workspace/.git),不另开一个。理由:
+#   · git 工具管的是**这个工作区**的版本历史,提交理应出现在用户能看见、能继续
+#     使用的仓库里 —— 搬到一个隐藏的状态目录,用户 `git log` 看不到,毫无意义;
+#   · 工作区本来就常常是用户自己的项目(甚至是仓库根目录),那时更该直接用它
+#     已有的 .git,而不是在旁边造一个平行仓库;
+#   · README 的钩子逃逸风险是这套设计**已知并接受**的代价(见「安全边界与已知风险」)。
+# 每轮自动快照是另一回事:它绝不能动用户的仓库,所以影子仓库放在会话目录里
+# (见 snapshot.py)。两套东西各管各的。
+GIT_DIR = ROOT / ".git"
 # 克隆进来的外部仓库统一放这里,每个自成一体,不干扰 workspace 根仓库的自管版本。
 # **不在启动时创建**:没人 clone 就不该在用户的工作区里凭空多一个目录(clone 工具
 # 落盘时会自己建父目录)。这条对 .trash/ 同理,见 tools/trash.py。
@@ -238,10 +239,8 @@ CLONES_DIR = ROOT / "clones"
 # agent 赖以运作、绝不能删/挪的目录。比"只在递归时检查"严格 —— 任何时候都不许碰。
 # 放在这里(而不是 trash 工具里)是因为 fs 的 move_file 和 trash 的删除类工具都要用,
 # 让工具之间互相 import 会成环(core 谁都不依赖,是唯一安全的公共落点)。
-# **工作区里的 .git 无论新旧都保护** —— 它可能是用户自己的仓库(新的 agent 仓库
-# 已经搬到 STATE_DIR,但老工作区里那个还可能是我们的,也可能是用户的)。
-# STATE_DIR 本来就在 safe_path 之外,列进来是纵深防御。
-PROTECTED_DIRS = (ROOT, TRASH_DIR, ROOT / ".git", MEMORY_FILE.parent, CLONES_DIR, STATE_DIR)
+# STATE_DIR 在 safe_path 之外,列进来是纵深防御。
+PROTECTED_DIRS = (ROOT, TRASH_DIR, GIT_DIR, MEMORY_FILE.parent, CLONES_DIR, STATE_DIR)
 
 
 def is_system_dir(path: Path) -> bool:
