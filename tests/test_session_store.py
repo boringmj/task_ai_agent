@@ -41,6 +41,27 @@ def _write_raw(sid: str, text: str) -> None:
 
 # ============================== 存与读 ==============================
 
+def test_the_session_title_round_trips_and_shows_up_in_the_list(store):
+    """标题存在索引里 —— 启动时不必重算,`/sessions` 直接能显示。"""
+    session.register_session("s-title")
+
+    session.set_session_title("s-title", "北京明天天气")
+
+    assert session.session_title("s-title") == "北京明天天气"
+    row = next(s for s in session.list_sessions() if s["id"] == "s-title")
+    assert row["title"] == "北京明天天气"
+
+
+def test_clearing_a_session_clears_its_title(store):
+    """`/new` 之后是新对话,旧标题不该继续代表它。"""
+    session.register_session("s2")
+    session.set_session_title("s2", "旧标题")
+
+    session.clear_session("s2")
+
+    assert session.session_title("s2") == ""
+
+
 def test_the_history_round_trips(store):
     session.append_messages([{"role": "user", "content": "你好"}], "s1")
     session.append_messages([{"role": "assistant", "content": "在"}], "s1")

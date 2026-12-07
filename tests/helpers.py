@@ -46,6 +46,14 @@ os.environ["MODEL"] = "fake"
 # **测试默认不发起前置思考的第二次请求** —— 否则每个走 loop.run 的用例都会真的打一次
 # 模型。要测前置思考的用例自己把 PRETHINK 打开,并把 llm.client 换成假客户端。
 os.environ["PRETHINK"] = "0"
+# 标题:测试默认关掉,免得每个走 stream_model 的用例都去要标题。
+# 要测标题的用例自己打开,并把 session 那几个函数换成假的。
+os.environ["CONVERSATION_TITLE"] = "0"
+# 抓取默认走本地实现,别让单元测试真的打到官方接口(那是要花钱的)。
+# 搜索保留官方默认(要测默认值),但下面的 DEEPSEEK_API_KEY 是假值 —— 凡是走到
+# web_search 的用例必须自己替换 httpx 或 _search_deepseek,不允许真的发请求。
+os.environ["FETCH_PROVIDER"] = "local"
+os.environ["SEARCH_PROVIDER"] = "deepseek"
 os.environ["SUBAGENT_MAX_STEPS"] = "20"      # 测试里的脚本都很短,步数上限调小更早暴露问题
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))

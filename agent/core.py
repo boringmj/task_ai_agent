@@ -20,15 +20,40 @@ load_dotenv()
 MODEL = os.environ.get("MODEL", "deepseek-flash")
 # 模型服务地址(OpenAI 兼容接口)。**只填到 /v1 为止**,SDK 会自己拼 /chat/completions;
 # 填成 .../v1/responses 之类的完整端点会拼出一条不存在的路径(实测 404)。
-# 默认是 OpenCode Go 的基址;换服务商只改 .env,不用动代码。
-BASE_URL = os.environ.get(
-    "OPENAI_BASE_URL", "https://opencode.ai/inference/go/openai/v1"
-)
+# 默认 DeepSeek 官方。第三方兼容网关是**配置出来的**,不是代码里写死的:
+# 换服务商只改 DEEPSEEK_BASE_URL 与对应的 key。
+BASE_URL = os.environ.get("DEEPSEEK_BASE_URL", "https://api.deepseek.com")
+# 官方 Search / Fetch 的基址。和对话基址分开:对话即使走了第三方兼容网关,
+# 官方的搜索/抓取仍可单独使用(前提是 key 是官方的)。第三方网关通常没有这两个接口。
+DEEPSEEK_TOOLS_BASE_URL = os.environ.get(
+    "DEEPSEEK_TOOLS_BASE_URL", "https://api.deepseek.com"
+).rstrip("/")
+# 文档对**对话基址**的约定是「只填到 /v1 为止」,而下面拼接口时用的是 /v1/tools/...。
+# 用户照同一个约定把它填成 .../v1 的话,就会拼出 /v1/v1/tools 全 404 —— 这里替他剥掉。
+if DEEPSEEK_TOOLS_BASE_URL.endswith("/v1"):
+    DEEPSEEK_TOOLS_BASE_URL = DEEPSEEK_TOOLS_BASE_URL[:-3]
+# 少数第三方网关要求每个请求带一个会话标识头。默认不发送 ——
+# 这是兼容配置,不是默认行为;填头名(如 x-xxx-session)后才会带上。
+SESSION_HEADER = os.environ.get("SESSION_HEADER", "").strip()
 # 前置思考:每条用户消息先做一轮理解、追问判断、回复形式选择,再作答。
 # 它是**拿 token 换回答质量**的开关 —— 默认开;设 PRETHINK=0 可关掉省成本。
 PRETHINK = os.environ.get("PRETHINK", "1").strip().lower() not in (
     "0", "false", "off", "no", "否"
 )
+# 会话标题:DeepSeek 官方在首轮回答时**顺带生成**,不额外计费,也不用多一次请求。
+# auto(默认)= 只有对话基址是官方时才开启;第三方网关未必认这个字段,别硬发。
+# 1 强制开、0 关。标题只在本会话首轮请求上要,拿到后不再要。
+_title_switch = os.environ.get("CONVERSATION_TITLE", "auto").strip().lower()
+if _title_switch in ("1", "true", "on", "yes", "是"):
+    CONVERSATION_TITLE = True
+elif _title_switch in ("0", "false", "off", "no", "否"):
+    CONVERSATION_TITLE = False
+else:
+    CONVERSATION_TITLE = urlparse(BASE_URL).hostname == "api.deepseek.com"
+# 本地兜底标题(取用户首句)不花任何请求,和「要不要向官方要标题」是两件事:
+# 第三方网关下 CONVERSATION_TITLE 是 False,但会话列表里仍该有名字。
+# 只有显式关掉(CONVERSATION_TITLE=0)时才连兜底一起关。
+TITLE_FALLBACK = _title_switch not in ("0", "false", "off", "no", "否")
 # 模型支持的上下文窗口大小
 MAX_CONTEXT_TOKENS = int(os.environ.get("MAX_CONTEXT_TOKENS", "128000"))
 # 自动压缩阈值大小百分比
@@ -182,12 +207,13 @@ def is_system_dir(path: Path) -> bool:
 
 
 
-# 兼容 OpenAI 协议的服务都走这一条客户端,换服务商只改 OPENAI_BASE_URL
+# 兼容 OpenAI 协议的服务都走这一条客户端,换服务商只改 DEEPSEEK_BASE_URL。
+# 默认 DeepSeek 官方;第三方网关通过配置接入,不在这里写死。
 client = OpenAI(
     api_key=os.environ["DEEPSEEK_API_KEY"],
     base_url=BASE_URL,
-    # OpenCode Go 要求客户端自报身份(不能是通用 SDK/HTTP 库名),否则流量会被当成滥用。
-    # 会话标识不放在这里 —— 它会随 /switch 变,所以每次请求现取(见 llm.session_headers)。
+    # 自报身份,不冒充通用 SDK/HTTP 库。会话标识不放在这里 —— 它会随 /switch 变,
+    # 而且只有配了 SESSION_HEADER 的第三方网关才需要(见 llm.session_headers)。
     default_headers={"User-Agent": "task-ai-agent/1.0"},
 )
 

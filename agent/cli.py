@@ -18,6 +18,7 @@ from .core import (
     SCRATCH_MAX_AGE_DAYS,
     SESSION_RESUME_CHARS,
     SESSION_RESUME_MESSAGES,
+    TITLE_FALLBACK,
     TRASH_MAX_AGE_DAYS,
     console,
     purge_scratch,
@@ -587,6 +588,30 @@ def _run_turn(messages: list[dict], text: str | None) -> None:
         _abort_turn(messages, f"\n[出错,本轮中止]{type(exc).__name__}: {exc}")
         return
     _render_reply(reply)
+    if text:
+        _ensure_session_title(text)
+
+
+def _fallback_title(text: str) -> str:
+    """官方没给标题时的兜底:取用户第一句话的前几十个字符。"""
+    one = " ".join((text or "").split())
+    return one[:30] + ("…" if len(one) > 30 else "")
+
+
+def _ensure_session_title(text: str) -> None:
+    """首轮结束后还没有标题,就用用户这句话兜底。
+
+    官方标题通常在流里已经存下了(见 llm.stream_model);没拿到(拒答、出错、
+    第三方网关不认这个字段)时才走这里 —— 会话列表里总得有个能认的名字。
+    兜底本身不花请求,所以只看 TITLE_FALLBACK(显式关掉标题时才关)。
+    """
+    if not TITLE_FALLBACK or not text.strip():
+        return
+    # 走模块属性而不是顶层导入的 current_session_id —— 测试里要能替换它。
+    sid = session.current_session_id()
+    if session.session_title(sid):
+        return
+    session.set_session_title(sid, _fallback_title(text))
 
 
 def _session_loop() -> None:
@@ -636,7 +661,11 @@ def _session_loop() -> None:
                   + f"(/help 有说明);上下文到 {AUTO_COMPACT_RATIO:.0%} 自动压缩。",
                   style="dim")
     console.print(f"工作区:{ROOT}", style="dim")
-    console.print(f"会话:{session_id} — {session_note};{resume_note}", style="dim")
+    title = session.session_title(session_id)
+    # markup=False:标题来自模型或用户首句,里面只要有 [/xxx] 这类片段,
+    # rich 会当成闭合标签解析并抛 MarkupError —— 在进主循环之前就把程序弄挂了。
+    console.print(f"会话:{session_id}{' 「' + title + '」' if title else ''}"
+                  f" — {session_note};{resume_note}", style="dim", markup=False)
     # 上次进程退出时没跑完的子 agent:标成「中断」。**不自动续跑** —— 中断那一步的
     # 副作用是未知的,由主 agent 决定接着干还是重派。
     #

@@ -38,11 +38,11 @@
 | **三层沙箱** | Docker 容器(默认)、QEMU/Alpine 虚拟机(按需)、工作区；VM 里还有 vmserver 提供命令执行与端口转发 |
 | **技能系统** | 三级加载:元数据常驻、正文按需、资源用到才读。技能再多也只按每个约 100 词占常驻空间 |
 | **长期记忆** | `<工作区>/.agent/memory.md`,启动时注入,之后每轮开跑前按磁盘内容刷新;agent 会自己判断该记什么 |
-| **会话** | 每段会话有自己的对话历史**和自己的虚拟机磁盘**,互不干扰;可切换、可恢复 |
+| **会话** | 每段会话有自己的对话历史**和自己的虚拟机磁盘**,互不干扰;可切换、可恢复;首轮自动生成标题 |
 | **成本可见** | `/tokens` 看上下文 / 本轮 / 本会话三段用量与缓存命中;子 agent 的账单独记 |
 | **能改文件** | 行区间读取、行级编辑、写作前有体积护栏、删除进回收站可还原 |
 | **能看屏幕** | 截图、点击、键入、拖拽(直接作用于真实桌面,默认最克制的一类) |
-| **联网** | 网页阅读模式抓取(自动去掉导航/广告,转结构化 Markdown)、原样抓取、搜索(博查 / Tavily / DuckDuckGo)、下载、git |
+| **联网** | 默认走 DeepSeek 官方 Search / Fetch(网页转结构化 Markdown,官方不可用时回退本地抓取);第三方搜索/抓取作为可配置替代;另有下载、git |
 
 ## 快速开始
 
@@ -190,7 +190,7 @@ sessions/               会话数据:对话历史 + 每会话一块虚拟机磁�
 | `/help [指令]` | 列出全部指令;带名字看那一条的详细用法 |
 | `/tokens` | 上下文占用、本轮用量、本会话累计(含缓存命中) |
 | `/subtasks [任务号] [enter\|kill\|log\|all\|off]` | 看子 agent 在干什么 / 接管它 / 叫停它 |
-| `/sessions` | 列出这个工作区的全部会话,标明当前是哪个 |
+| `/sessions` | 列出这个工作区的全部会话:标题、最后使用时间、当前是哪个 |
 | `/switch [会话id\|new]` | 切换会话(连带换它自己的虚拟机磁盘) |
 | `/compact` | 手动压缩对话历史,释放上下文 |
 | `/reset`(别名 `/new`) | 丢掉对话历史重新开始(工作区文件、记忆文件、VM 磁盘都不动;记忆每轮重读,改了文件下一轮就生效) |
@@ -205,12 +205,19 @@ sessions/               会话数据:对话历史 + 每会话一块虚拟机磁�
 | --- | --- | --- |
 | `DEEPSEEK_API_KEY` | 必填 | API key |
 | `MODEL` | `deepseek-flash` | 模型名 |
+| `DEEPSEEK_BASE_URL` | `https://api.deepseek.com` | 对话基址。默认官方;第三方 OpenAI 兼容网关改这里,key 也跟着换 |
+| `DEEPSEEK_TOOLS_BASE_URL` | `https://api.deepseek.com` | 官方 Search / Fetch 的基址。对话走第三方时,官方搜索/抓取仍可单独使用(末尾的 `/v1` 会被自动剥掉) |
+| `DEEPSEEK_TOOLS_API_KEY` | 空 | 官方 Search / Fetch 用的 key。对话改用第三方网关、`DEEPSEEK_API_KEY` 也换成那家的 key 时,填这个官方 key;留空则沿用 `DEEPSEEK_API_KEY` |
+| `SESSION_HEADER` | 空 | 少数第三方网关要求每个请求带会话标识头时,填它的头名;默认不发 |
+| `CONVERSATION_TITLE` | `auto` | 会话标题。`auto` = 对话基址是官方时开启;`1` 强制、`0` 关闭。标题由模型首轮顺带生成,不额外计费 |
 | `PRETHINK` | `1` | 前置独立思考:每条用户消息先由一次独立请求转成结构化分析,替换原始输入交给主 agent;设 `0` 关闭(省一次请求,回答质量可能下降) |
 | `MAX_CONTEXT_TOKENS` | `128000` | 模型上下文上限,自动压缩按它的比例算 |
 | `AUTO_COMPACT_RATIO` | `0.9` | 用到多少就自动压一次 |
 | `MAX_STEPS` | `50` | 主 agent 单轮步数上限 |
 | `AGENT_WORKSPACE` | `workspace` | 工作区目录,必须是项目内的子目录(多实例各自跑不同工作区时设它) |
-| `SEARCH_PROVIDER` / `SEARCH_API_KEY` | 无 | `bocha` / `tavily` / `duckduckgo`;不配则 `web_search` 直接报错,其余功能不受影响 |
+| `SEARCH_PROVIDER` / `SEARCH_API_KEY` | `deepseek` / 空 | 默认 DeepSeek 官方 Search(用 `DEEPSEEK_API_KEY`,¥5/1000 成功请求)。可换成 `bocha` / `tavily` / `duckduckgo`;`bocha` 和 `tavily` 需要 `SEARCH_API_KEY`,`duckduckgo` 不需要 |
+| `FETCH_PROVIDER` | `deepseek` | 抓取实现。`deepseek` = 官方 Fetch(¥5/1000 成功请求),失败自动回退本地;`local` = 只用本地 httpx + trafilatura |
+| `SEARCH_TIMEOUT` / `DEEPSEEK_FETCH_TIMEOUT` | `20` / `30` | 官方 Search / Fetch 的超时(秒) |
 | `FETCH_READER_CHARS` | `40000` | `fetch_url`(阅读模式)返回正文的字符上限,超出截断并注明 |
 | `MAX_FETCH_CHARS` | `200000` | `fetch_text`(原样抓取)的文本上限;比旧版的 3MB 小得多,避免一次撑爆上下文 |
 | `DOCKER_IMAGE` | `python:3.11-slim` | 容器镜像 |

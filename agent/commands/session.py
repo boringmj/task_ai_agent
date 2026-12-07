@@ -27,14 +27,16 @@ from ..tools.vm import VM_AUTOSTART
 def cmd_reset(ctx: Context) -> str:
     """清空会话:只留下开头的 system 消息(下一轮开始前记忆会按磁盘刷新),并删掉存档。"""
     # 延迟导入,避免 commands ↔ session / loop 之间成环
-    from .. import tasks
+    from .. import llm, tasks
     from ..session import clear_session, current_session_id
 
     kept = 0
     while kept < len(ctx.messages) and ctx.messages[kept].get("role") == "system":
         kept += 1
     del ctx.messages[kept:]
-    clear_session(current_session_id())
+    sid = current_session_id()
+    clear_session(sid)              # 历史与标题一起清
+    llm.reset_title_attempt(sid)    # 新对话可以重新生成标题
     # **子 agent 要一起收掉。** 否则它们还挂着:跑着的继续烧 token(花在一段已经不要了
     # 的对话上),干完的继续按「待办」通报进刚清空的新对话 —— 实测就是这个现象。
     note = tasks.clear_for_reset()
@@ -62,7 +64,11 @@ def cmd_sessions(ctx: Context) -> str:
     if not rows:
         return "(这个工作区还没有会话记录)"
     active = current_session_id()
-    lines = [f"当前活跃会话:{active}", "", "全部会话(最近在前):"]
+    active_row = next((s for s in rows if s["id"] == active), None)
+    active_label = active
+    if active_row and active_row.get("title"):
+        active_label += f"「{active_row['title']}」"
+    lines = [f"当前活跃会话:{active_label}", "", "全部会话(最近在前):"]
     for s in rows:
         # 状态要一眼看出来:哪个是当前、哪个被别的 agent 占着(切不过去)、
         # 哪个是空的、哪个目录已经没了
@@ -74,7 +80,8 @@ def cmd_sessions(ctx: Context) -> str:
             state = "(目录已丢失)"
         else:
             state = "空闲"
-        lines.append(f"  {s['id']}  最后使用 {s['last_used']}  {state}")
+        lines.append(f"  {s['id']}  「{s.get('title') or '未命名'}」  "
+                     f"最后使用 {s['last_used']}  {state}")
     return "\n".join(lines)
 
 
@@ -116,7 +123,8 @@ def cmd_switch(ctx: Context) -> str:
                 state = "(目录已丢失)"
             else:
                 state = "空闲"
-            lines.append(f"  {s['id']}  最后使用 {s['last_used']}  {state}")
+            lines.append(f"  {s['id']}  「{s.get('title') or '未命名'}」  "
+                         f"最后使用 {s['last_used']}  {state}")
         return "\n".join(lines)
 
     creating = target.lower() in ("new", "新")

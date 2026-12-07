@@ -1,7 +1,7 @@
-"""每个模型请求都要带 x-opencode-session(OpenCode Go 的路由/缓存凭证)。
+"""会话标识头:只有配置了 `SESSION_HEADER` 才会带。
 
-**为什么值得单独测**:这玩意儿漏了是**硬错**——服务端直接 400,而不是变慢或者降级;
-可它又只在新加一个请求调用点时漏(现有的三处都带了)。用假 client 抓参数,零成本。
+这玩意儿对某些第三方网关是硬要求(漏了直接 400),但**默认不该出现在请求里** ——
+DeepSeek 官方不需要它,多带一个自定义头只是噪音。所以它必须是一条兼容配置。
 """
 from __future__ import annotations
 
@@ -26,34 +26,48 @@ class _Recorder:
         return NS(choices=[NS(message=NS(content=self.reply))])
 
 
-def test_stream_request_carries_current_session(monkeypatch):
+def test_no_custom_header_by_default(monkeypatch):
+    """没配 SESSION_HEADER 时不发自定义头。"""
     rec = _Recorder()
     monkeypatch.setattr(llm, "client", rec)
+    monkeypatch.setattr(llm, "SESSION_HEADER", "")
+
+    llm.stream_model([{"role": "user", "content": "hi"}])
+
+    assert rec.calls[0]["extra_headers"] == {}
+
+
+def test_the_configured_header_carries_the_current_session(monkeypatch):
+    rec = _Recorder()
+    monkeypatch.setattr(llm, "client", rec)
+    monkeypatch.setattr(llm, "SESSION_HEADER", "x-session-id")
 
     llm.stream_model([{"role": "user", "content": "hi"}])
 
     sid = session.current_session_id()
-    assert rec.calls[0]["extra_headers"] == {"x-opencode-session": sid}
+    assert rec.calls[0]["extra_headers"] == {"x-session-id": sid}
 
 
 def test_sub_agent_gets_its_own_session_id(monkeypatch):
     """子 agent 是另一段独立对话 —— 共用一个 id 会让路由和缓存互相干扰。"""
+    monkeypatch.setattr(llm, "SESSION_HEADER", "x-session-id")
     main = _Recorder()
     monkeypatch.setattr(llm, "client", main)
     llm.stream_model([{"role": "user", "content": "hi"}])
-    main_sid = main.calls[0]["extra_headers"]["x-opencode-session"]
+    main_sid = main.calls[0]["extra_headers"]["x-session-id"]
 
     sub = _Recorder()
     monkeypatch.setattr(llm, "client", sub)
     with use(AgentCtx(role="sub", task_id="t7")):
         llm.stream_model([{"role": "user", "content": "hi"}])
-    sub_sid = sub.calls[0]["extra_headers"]["x-opencode-session"]
+    sub_sid = sub.calls[0]["extra_headers"]["x-session-id"]
 
     assert sub_sid == f"{session.current_session_id()}-t7"
     assert sub_sid != main_sid
 
 
-def test_compact_requests_carry_session_too(monkeypatch):
+def test_compact_requests_carry_the_same_header(monkeypatch):
+    monkeypatch.setattr(llm, "SESSION_HEADER", "x-session-id")
     rec = _Recorder(reply="摘要")
     monkeypatch.setattr(loop, "client", rec)
 

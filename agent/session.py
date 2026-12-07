@@ -209,6 +209,48 @@ def set_current_session(sid: str) -> None:
     register_session(_current_session)
 
 
+def session_title(sid: str) -> str:
+    """这个会话的标题。没有就返回空串(老索引里没有这个字段,是正常的)。"""
+    entry = _index_load()["workspaces"].get(_workspace_key()) or {}
+    meta = (entry.get("sessions") or {}).get(sid) or {}
+    return str(meta.get("title") or "")
+
+
+def set_session_title(sid: str, title: str) -> None:
+    """记下会话标题(模型首轮回答时顺带生成)。
+
+    空标题不写 —— 免得某次没拿到标题,反而把已有的擦掉。
+    """
+    title = " ".join((title or "").split())[:60]
+    if not title:
+        return
+    try:
+        index = _index_load()
+        entry = index["workspaces"].get(_workspace_key())
+        if not entry:
+            return
+        session = entry.get("sessions", {}).get(sid)
+        if session is None or session.get("title") == title:
+            return
+        session["title"] = title
+        _index_save(index)
+    except Exception:  # noqa: BLE001 - 标题存不下不该影响对话
+        pass
+
+
+def clear_session_title(sid: str) -> None:
+    """丢掉标题。`/reset` 之后是新对话,旧的标题不再代表它。"""
+    try:
+        index = _index_load()
+        entry = index["workspaces"].get(_workspace_key()) or {}
+        session = (entry.get("sessions") or {}).get(sid)
+        if session and "title" in session:
+            del session["title"]
+            _index_save(index)
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def _owner_alive(sid: str) -> bool:
     """这个会话是不是正被**另一个活着的进程**占着。"""
     try:
@@ -280,6 +322,7 @@ def list_sessions() -> list[dict]:
         exists = session_dir(sid).exists()
         out.append({
             "id": sid,
+            "title": (meta or {}).get("title", ""),
             "created": (meta or {}).get("created", "?"),
             # 给人看的,把 ISO 的 "T" 换成空格(如 2026-09-14 16:29:19)。
             # 换的是同一个字符位,字典序不变 —— 下面按它排序仍然是对的。
@@ -540,8 +583,12 @@ def release_owner(sid: str, instance: str | None = None) -> None:
 
 
 def clear_session(sid: str) -> None:
-    """丢掉这个会话的历史(用户要开新会话时用)。"""
+    """丢掉这个会话的历史(用户要开新会话时用)。标题也一并清掉 ——
+
+    标题描述的是那段对话,对话没了,旧的标题只会让 `/sessions` 误导人。
+    """
     try:
         session_file(sid).unlink(missing_ok=True)
     except OSError:
         pass
+    clear_session_title(sid)

@@ -6,8 +6,10 @@ from rich.markdown import Markdown
 
 from . import ctx, prompts
 from .core import (
+    CONVERSATION_TITLE,
     MODEL,
     MAX_CONTEXT_TOKENS,
+    SESSION_HEADER,
     client,
 )
 from .tools.registry import TOOLS
@@ -134,16 +136,62 @@ def usage_detail() -> str:
 
 
 def session_headers() -> dict[str, str]:
-    """每次请求现取的会话标识(OpenCode Go 用它做路由与 prompt 缓存,缺了直接 400)。
+    """按配置给请求带会话标识头;**默认返回空 dict**。
+
+    只有少数第三方网关要求这个(缺了会 400),它属于**兼容配置**,不是默认行为 ——
+    DeepSeek 官方不需要。配了 SESSION_HEADER(填头名)才会带上。
 
     **不能缓存成常量**:`/switch` 会在运行中换掉会话 id(见 session.current_session_id)。
     子 agent 是另一段独立对话,加任务 id 后缀区分开 —— 共用主会话的 id 会让多个子 agent
     的路由与缓存互相干扰。
     """
+    if not SESSION_HEADER:
+        return {}
     from . import session          # 延迟导入:session 依赖 core,顶层导入容易成环
     sid = session.current_session_id()
     c = ctx.current()
-    return {"x-opencode-session": f"{sid}-{c.task_id}" if c.is_sub and c.task_id else sid}
+    value = f"{sid}-{c.task_id}" if c.is_sub and c.task_id else sid
+    return {SESSION_HEADER: value}
+
+
+# 「这个会话已经要过标题了」。标题只在首轮请求上要,拿到后不再要 ——
+# 否则没拿到标题的会话会每轮都让服务端等最多 5 秒。
+_title_attempted: set[str] = set()
+
+
+def reset_title_attempt(sid: str | None = None) -> None:
+    """`/reset` 之后清掉标记,让新对话能重新生成标题。"""
+    if sid is None:
+        _title_attempted.clear()
+    else:
+        _title_attempted.discard(sid)
+
+
+def _title_request() -> tuple[bool, str]:
+    """这次请求要不要让官方顺带生成标题。返回 (要不要, 记在哪个会话上)。"""
+    if not CONVERSATION_TITLE:
+        return False, ""
+    c = ctx.current()
+    if c.is_sub:                       # 子 agent 是任务,不需要会话标题
+        return False, ""
+    from . import session
+    sid = session.current_session_id()
+    if sid in _title_attempted or session.session_title(sid):
+        return False, ""
+    # 标记要等请求**真的跑完**再记(见 stream_model)—— 请求失败/被打断不该算「要过了」,
+    # 否则一次网络抖动就把这个会话唯一一次官方标题用掉了。
+    return True, sid
+
+
+def _chunk_title(obj) -> str:
+    """从 chunk/delta 里取标题。SDK 的模型可能把未知字段放进 model_extra。"""
+    value = getattr(obj, "title", None)
+    if not value:
+        extra = getattr(obj, "model_extra", None) or {}
+        value = extra.get("title")
+    if isinstance(value, str):
+        return " ".join(value.split())[:60]
+    return ""
 
 
 def _prethink_transcript(messages: list[dict]) -> str:
@@ -221,13 +269,28 @@ def stream_model(messages: list[dict]) -> tuple[str, list[dict], str]:
             ctx.out().print()            # 思考结束,换行
             reasoning_open = False
 
-    stream = client.chat.completions.create(
-        model=MODEL, messages=messages, tools=TOOLS, stream=True,
-        stream_options={"include_usage": True},  # 让末尾那一帧带上 token 用量,供上下文统计
-        extra_headers=session_headers(),         # 每个请求都要带,见该函数的说明
-    )
+    want_title, title_sid = _title_request()
+    request = {
+        "model": MODEL, "messages": messages, "tools": TOOLS, "stream": True,
+        "stream_options": {"include_usage": True},  # 让末尾那一帧带上 token 用量
+        "extra_headers": session_headers(),         # 配了才带,默认空
+    }
+    if want_title:
+        # 官方在**首轮回答时顺带生成**标题,不额外计费,也不用多一次请求。
+        # 第三方网关未必认这个字段,所以默认只在官方基址上开(auto)。
+        request["extra_body"] = {"title": {"enabled": True}}
+    stream = client.chat.completions.create(**request)
     for chunk in stream:
         _record_usage(getattr(chunk, "usage", None))
+        if want_title:
+            # 流式下标题在最后一个 chunk 的 delta.title;也兼容顶层的 title。
+            title = _chunk_title(chunk)
+            if not title and getattr(chunk, "choices", None):
+                title = _chunk_title(chunk.choices[0].delta)
+            if title:
+                from . import session
+                session.set_session_title(title_sid, title)
+                want_title = False
         if not getattr(chunk, "choices", None):  # 纯用量帧等没有 choices 的 chunk
             continue
         delta = chunk.choices[0].delta
@@ -266,6 +329,11 @@ def stream_model(messages: list[dict]) -> tuple[str, list[dict], str]:
                 if getattr(fn, "arguments", None):
                     slot["function"]["arguments"] += fn.arguments
     _close_reasoning()
+
+    # 流正常跑完还没拿到标题,才算「这次要过了」:服务器没给(拒答/网关不认这个字段)
+    # 就别每轮再等那 5 秒。中途抛异常则走不到这里,下一轮还能再要。
+    if want_title:
+        _title_attempted.add(title_sid)
 
     tool_calls = [tool_slots[i] for i in sorted(tool_slots)]
     content = "".join(content_parts)

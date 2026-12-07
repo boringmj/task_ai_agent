@@ -205,14 +205,13 @@ def test_an_unknown_charset_falls_back_to_detection_or_utf8():
     assert "中文" in text
 
 
-def test_the_tool_description_tells_the_model_it_is_static_only():
-    """**这条是产品要求**:模型必须知道异步页面可能只拿到空壳,别凭空补全。"""
+def test_the_tool_description_explains_the_official_path_and_the_async_caveat():
+    """**这条是产品要求**:模型要知道默认走官方、失败会回退,以及异步页面可能拿不到。"""
     from agent.tools.registry import TOOLS
 
     description = next(t["function"]["description"] for t in TOOLS
                        if t["function"]["name"] == "fetch_url")
-    assert "不执行 JavaScript" in description
-    assert "异步" in description
+    assert "DeepSeek 官方 Fetch" in description
+    assert "自动回退" in description
+    assert "异步加载" in description
     assert "不要凭空补全" in description
-    assert "fetch_text" not in description, \
-        "fetch_text 同样不执行 JS,把它当异步页面的退路是误导"
