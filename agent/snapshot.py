@@ -109,6 +109,15 @@ def _ensure(shadow: Path, sid: str) -> None:
         _git(shadow, "init")
         _git(shadow, "config", "user.name", "agent-snapshot")
         _git(shadow, "config", "user.email", "snapshot@agent.local")
+    # 两条配置每次 ensure 都补(对旧仓库也生效,和 exclude 同一个理由):
+    #   · core.longpaths:Windows 上工作区路径一深,git add 会直接报 "Filename too long"
+    #     并中止 —— 结果是一条文件都没暂存,commit 随后吐出 "Changes not staged" 的
+    #     误导性输出(实测踩过)。这行的代价只是一次 config 读取。
+    #   · core.autocrlf=false:快照要原样保存字节。若继承 Windows 常见的 autocrlf=true,
+    #     blob 会被换行归一化,将来 restore 回工作区时会把 CRLF 文件改成 LF ——
+    #     "恢复"反而改坏了文件。
+    _git(shadow, "config", "core.longpaths", "true")
+    _git(shadow, "config", "core.autocrlf", "false")
     # 忽略项幂等补全(和 git.py 的 _git_ensure_exclude 同一个理由:后加的排除项
     # 对已存在的仓库也要生效)。info/ 由 init 建出来,残缺时兜底建一次。
     info = shadow / "info"
@@ -164,7 +173,13 @@ def _commit(shadow: Path, sid: str, label: str, establish: bool = False) -> bool
     也要拍一张空基线 —— 否则第一张就成了 after:,整棵树都被算成 AI 新增的,
     而真正的"AI 改了什么"就没了参照物。
     """
-    _git(shadow, "add", "-A")
+    added = _git(shadow, "add", "-A")
+    if added.returncode != 0:
+        # add 一失败,后面 commit 只会拿不到暂存内容、吐一段 "Changes not staged" 的
+        # 误导性输出(把真正的原因埋掉)。这里如实报 add 自己的错误。
+        detail = (added.stderr or added.stdout).strip()[:300]
+        _note(f"快照没能暂存工作区(add 失败):{detail}")
+        return False
     changed = bool(_git(shadow, "status", "--porcelain").stdout.strip())
     if not changed:
         head = _git(shadow, "rev-parse", "--verify", "-q", "HEAD")

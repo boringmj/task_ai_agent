@@ -18,9 +18,15 @@ from ..core import (
 
 
 # ---- trash 工具专属配置(环境变量名不变,仍可在 .env 覆盖)----
-# 回收站:删除的文件移到这里,不做真删除,超过 MAX_AGE_DAYS 天后启动时自动清空
-TRASH_DIR.mkdir(exist_ok=True)  # 回收站目录由本模块自己保证存在
+# 回收站:删除的文件移到这里,不做真删除,超过 MAX_AGE_DAYS 天后启动时自动清空。
+# **不在 import 时创建**:没删过东西就不该在用户的工作区里凭空多一个空目录 ——
+# 真要往里放东西时由 _ensure_trash() 建。
 TRASH_INDEX_FILE = TRASH_DIR / "index.json"  # 记录 回收站文件名 -> 原路径,支撑还原
+
+
+def _ensure_trash() -> None:
+    """到真要把东西放进回收站时才建目录(启动/只看不删时不该创建)。"""
+    TRASH_DIR.mkdir(parents=True, exist_ok=True)
 # 批量删的上限。删除是破坏性操作,一次几十个既难复核、也容易误伤 —— 20 个够用,超了就
 # 该让模型分批、把每一批都摆给用户看清楚。
 TRASH_MAX_BATCH = int(os.environ.get("TRASH_MAX_BATCH", "20"))
@@ -50,6 +56,7 @@ def _delete_one(path: str) -> str:
         dest = TRASH_DIR / f"{target.stem}.{stamp}-{seq}{target.suffix}"
         seq += 1
 
+    _ensure_trash()
     target.rename(dest)
     _trash_record(dest, target)  # 记下原路径,否则没法还原到原位置
     return f"{target.name} → {dest.name}"
@@ -162,6 +169,7 @@ def delete_dir(path: str, recursive: bool = False) -> str:
             )
 
     dest = _trash_dest(target.name)
+    _ensure_trash()
     target.rename(dest)
     _trash_record(dest, target)
     depth = "递归" if recursive else "空"
@@ -366,6 +374,8 @@ def purge_trash(max_age_days: int | None = None, name: str | None = None) -> str
         _trash_save(index)
         return f"已从回收站永久删除 {name}(不可恢复)。"
 
+    if not TRASH_DIR.is_dir():
+        return "删除 0 个文件。"   # 回收站还没建过(没删过东西):启动清理不该在这儿报错
     now = datetime.now()
     index = _trash_index()
     # 先把孤儿条目清掉:索引里指向的回收站文件已不在磁盘(例如被手动删了、

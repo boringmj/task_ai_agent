@@ -196,9 +196,10 @@ MEMORY_FILE = ROOT / ".agent" / "memory.md"
 # ---- git:工作区内容的版本管理 ----
 # 仓库建在 workspace 内部(独立于项目根的 .git),元数据在 .git/ 里,整体不出沙箱
 GIT_DIR = ROOT / ".git"
-# 克隆进来的外部仓库统一放这里,每个自成一体,不干扰 workspace 根仓库的自管版本
+# 克隆进来的外部仓库统一放这里,每个自成一体,不干扰 workspace 根仓库的自管版本。
+# **不在启动时创建**:没人 clone 就不该在用户的工作区里凭空多一个目录(clone 工具
+# 落盘时会自己建父目录)。这条对 .trash/ 同理,见 tools/trash.py。
 CLONES_DIR = ROOT / "clones"
-CLONES_DIR.mkdir(exist_ok=True)
 
 # agent 赖以运作、绝不能删/挪的目录。比"只在递归时检查"严格 —— 任何时候都不许碰。
 # 放在这里(而不是 trash 工具里)是因为 fs 的 move_file 和 trash 的删除类工具都要用,
