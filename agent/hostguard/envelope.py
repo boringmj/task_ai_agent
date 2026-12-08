@@ -1,0 +1,170 @@
+"""宿主机命令的授权信封:**这次会话允许碰哪儿、能不能联网、要不要审查**。
+
+**为什么单独一个对象,而不是散在环境变量里**:信封是"用户把机器托付到什么程度"的
+一次决定,必须能整体拿出来给模型看、给审计记、给测试构造。散着读的话,每次判断都要
+重新拼一遍,而且很容易某个分支漏读一项 —— 漏掉的恰好是收紧的那一项。
+
+**谁能改它**:只有用户在终端敲 `/hostshell`,以及启动时从 `.env` 读一次。工具参数
+里没有、记忆里也没有 —— 记忆是模型可写的,把授权放进记忆等于让它自己给自己扩权。
+"""
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, replace
+from pathlib import Path
+
+from ..core import ROOT
+
+MODES = ("off", "manual", "auto", "trusted")
+_FALSE = ("0", "false", "off", "no", "否")
+
+
+def _flag(name: str, default: str = "0") -> bool:
+    return os.environ.get(name, default).strip().lower() not in _FALSE
+
+
+def _float(name: str, default: float) -> float:
+    try:
+        return float(os.environ.get(name, str(default)))
+    except (TypeError, ValueError):
+        return default
+
+
+def _int(name: str, default: int) -> int:
+    try:
+        return int(os.environ.get(name, str(default)))
+    except (TypeError, ValueError):
+        return default
+
+
+def _with_root(dirs) -> tuple[Path, ...]:
+    """工作区**永远**在可写目录里。
+
+    它不是"用户额外给的权限",而是 agent 自己的成果树:排除掉的话,默认 cwd(工作区)
+    在 auto 模式下会立刻被拒,模型连个临时文件都放不了。用户加的目录是**追加**,
+    不是替换。
+    """
+    root = ROOT.resolve()
+    out = [root]
+    for item in dirs:
+        p = Path(item).resolve()
+        if p != root and p not in out:
+            out.append(p)
+    return tuple(out)
+
+
+def _dirs_from_env() -> tuple[Path, ...]:
+    """`HOST_SHELL_DIRS` 用 `;` 分隔(Windows 的 PATH 分隔符就是 `;`)。
+
+    没配时只给工作区。宿主机上别的目录要用户显式加 —— 默认把整个用户目录开出去,
+    等于信封一开始就没封上。
+    """
+    raw = os.environ.get("HOST_SHELL_DIRS", "").strip()
+    if not raw:
+        return (ROOT,)
+    out = []
+    for part in raw.replace("\n", ";").split(";"):
+        part = part.strip()
+        if not part:
+            continue
+        try:
+            out.append(Path(part).expanduser().resolve())
+        except OSError:
+            continue
+    return _with_root(out or (ROOT,))
+
+
+@dataclass(frozen=True)
+class Envelope:
+    """一次会话的宿主机授权。
+
+    字段全是"限制"而不是"开关":默认值取最保守的一档,要放开得由用户显式改。
+    """
+
+    mode: str = "off"                 # off / manual / auto / trusted
+    allow_dirs: tuple[Path, ...] = (ROOT,)
+    network: bool = False             # 默认断网:外发是最难撤回的一类操作
+    read_all: bool = True             # 读默认全盘,但敏感路径另有规则
+    review: bool = True               # auto 模式下是否调用 AI 审查器
+    review_model: str = ""            # 空 = 复用主模型
+    timeout: float = 120.0            # 单条命令默认时限(秒)
+    max_timeout: float = 900.0        # 模型能申请的上限
+    max_output: int = 10000           # 每个输出流进上下文的字符上限
+    allow_catastrophic: bool = False  # 是否允许灾难命令(默认连 trusted 都挡)
+
+    def normalized(self) -> "Envelope":
+        """把外部传进来的值收进合法范围 —— 信封本身不能因为一个手滑变成放行。"""
+        mode = self.mode if self.mode in MODES else "off"
+        timeout = max(1.0, min(float(self.timeout), float(self.max_timeout)))
+        return replace(
+            self,
+            mode=mode,
+            allow_dirs=tuple(Path(p).resolve() for p in self.allow_dirs) or (ROOT,),
+            timeout=timeout,
+            max_timeout=max(self.max_timeout, timeout),
+            max_output=max(1000, int(self.max_output)),
+        )
+
+    def describe(self) -> str:
+        """给人和模型看的一段说明。"""
+        dirs = "、".join(str(p) for p in self.allow_dirs) or "(空)"
+        return (
+            f"模式:{self.mode};可写目录:{dirs};"
+            f"网络:{'开' if self.network else '关'};"
+            f"读:{'全盘(敏感路径除外)' if self.read_all else '仅可写目录'};"
+            f"AI 审查:{'开' if self.review else '关'};"
+            f"单条时限:{self.timeout:.0f}s"
+        )
+
+
+def from_env() -> Envelope:
+    """按 `.env` 拼一份信封。**每次现读**,不在导入时冻结 —— 测试要能改环境变量。"""
+    mode = os.environ.get("HOST_SHELL_MODE", "off").strip().lower()
+    return Envelope(
+        mode=mode,
+        allow_dirs=_dirs_from_env(),
+        network=_flag("HOST_SHELL_NETWORK"),
+        read_all=_flag("HOST_SHELL_READ_ALL", "1"),
+        review=_flag("HOST_SHELL_REVIEW", "1"),
+        review_model=os.environ.get("HOST_REVIEW_MODEL", "").strip(),
+        timeout=_float("HOST_SHELL_TIMEOUT", 120.0),
+        max_timeout=_float("HOST_SHELL_MAX_TIMEOUT", 900.0),
+        max_output=_int("HOST_SHELL_MAX_OUTPUT", 10000),
+        allow_catastrophic=_flag("HOST_SHELL_ALLOW_CATASTROPHIC"),
+    ).normalized()
+
+
+def current() -> Envelope:
+    """当前会话的信封:终端里改过的优先,否则按环境变量现拼。"""
+    from .. import ctx
+    env = ctx.current().host_envelope
+    if env is None:
+        return from_env()
+    return env
+
+
+def set_envelope(env: Envelope) -> Envelope:
+    """把信封挂到当前主 agent 的上下文上。只有 `/hostshell` 和测试调用。"""
+    from .. import ctx
+    fixed = env.normalized()
+    ctx.current().host_envelope = fixed
+    return fixed
+
+
+def prompt_section(env: Envelope | None = None) -> str:
+    """注入系统提示词的那段宿主机事实 —— 模型写命令前得知道自己在哪种方言里。"""
+    env = env or current()
+    from .shells import detect
+    spec = detect()
+    if env.mode == "off":
+        return ""
+    return (
+        "# 宿主机命令\n\n"
+        f"- 操作系统:{os.name == 'nt' and 'Windows' or 'Linux/Unix'};"
+        f"固定 shell:{spec.label};方言:{spec.dialect}\n"
+        f"- 授权范围:{env.describe()}\n"
+        "- `host_shell` 只用于**容器或虚拟机做不到的宿主机操作**。`ls`、`cat`、`grep`、"
+        "`find` 这类容器里就有的简单命令**不要**走宿主机 —— 宿主机每条命令都要过规则和"
+        "审查,慢且费钱。\n"
+        "- 宿主机命令被拒绝不是故障:不要换写法绕过,按拒绝理由改道或如实报告。"
+    )

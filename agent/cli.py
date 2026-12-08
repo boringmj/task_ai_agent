@@ -295,6 +295,58 @@ def _take_line(timeout: float):
         return _IDLE
 
 
+# manual 模式下确认宿主机命令的超时:到点按拒绝。**不能无限等** —— 那会把一轮对话
+# 挂死,而且用户走开之后回来只会看到一条不知道等了多久的提示。
+_HOST_CONFIRM_TIMEOUT = 90.0
+_YES = {"y", "yes", "是", "允许", "执行", "ok", "确认"}
+_NO = {"n", "no", "否", "拒绝", "取消", "cancel", "q", ""}
+
+
+def _confirm_host_shell(title: str, body: str, timeout: float = _HOST_CONFIRM_TIMEOUT) -> bool:
+    """在终端里给用户看一条待执行的宿主命令,等 y/n。
+
+    命令由**程序**原样打印,不经过模型转述;AI 自述只作为其中一行、标明「自述」。
+    这是 manual 模式的全部意义:用户看到的是真正要跑的那串字。
+    """
+    if not sys.stdin.isatty():
+        console.print("! 非交互环境,宿主机命令已拒绝。", style="yellow", markup=False)
+        return False
+    console.print("─" * 46, style="dim")
+    console.print(f"! {title}", style="yellow", markup=False)
+    console.print(body, markup=False)
+    console.print("[y] 执行   [n] 拒绝   ("
+                  f"{int(timeout)} 秒无响应按拒绝)", style="dim", markup=False)
+    deadline = time.time() + timeout
+    need_prompt = True
+    while time.time() < deadline:
+        stop = getattr(ctx.current(), "host_confirm_stop", None)
+        if stop is not None and stop.is_set():
+            console.print("\n已中断,按拒绝处理。", style="dim", markup=False)
+            return False
+        # **提示符只打一次**。每隔 0.25 秒重打一次会把上面的命令正文顶出屏幕 ——
+        # 那样用户就只能凭记忆按 y,manual 模式也就失去意义了。
+        if need_prompt:
+            console.print("确认 > ", style="bold cyan", end="", markup=False)
+            need_prompt = False
+        item = _take_line(0.25)
+        if item is _IDLE:
+            continue
+        if item is None:
+            sys.stdout.write("\n")
+            return False
+        text = item.strip().lower()
+        if text in _YES:
+            console.print("已允许。", style="dim", markup=False)
+            return True
+        if text in _NO:
+            console.print("已拒绝。", style="dim", markup=False)
+            return False
+        console.print("请输入 y(执行)或 n(拒绝)。", style="dim", markup=False)
+        need_prompt = True
+    console.print("\n等待超时,已拒绝。", style="dim", markup=False)
+    return False
+
+
 def _read_multiline(prompt: str = "你 > "):
     """读取一段输入,空行提交 —— 支持粘贴多行并保留换行。
 
@@ -511,6 +563,12 @@ def _system_messages() -> list[dict]:
         messages.append(
             {"role": "system", "content": prompts.load("memory_injection", memory=memory)}
         )
+    # **宿主机授权放在最后** —— 它最容易变(用户随时 /hostshell),放前面会把
+    # 前面的前缀缓存一起打掉。关闭时不加这一条,省 token。
+    from .hostguard import envelope as host_envelope
+    section = host_envelope.prompt_section()
+    if section:
+        messages.append({"role": "system", "content": section})
     return messages
 
 
@@ -631,6 +689,11 @@ def _ensure_session_title(text: str) -> None:
 
 def _session_loop() -> None:
     _make_stdio_forgiving()
+    # 宿主机命令的授权与确认钩子。信封在这里定下来,之后只有 /hostshell 能改;
+    # 确认钩子挂在主 agent 的上下文上,工具侧只认"有没有这个回调"。
+    from .hostguard import envelope as host_envelope
+    ctx.current().host_envelope = host_envelope.from_env()
+    ctx.current().confirm = _confirm_host_shell
     # **读线程要等启动完再起**(见下面主循环前的那一处)。这里先不碰它。
     #
     # 原来是在这儿起的,结果实测出一个很难查的问题:启动期(导入/恢复会话/Docker 探活,
@@ -647,6 +710,15 @@ def _session_loop() -> None:
     session_note = session_note_text()
     history, resume_note = load_session(session_id)
     messages.extend(history)
+    # 恢复会话时把最近的**真实用户消息**补进审查器的任务范围。不补的话,重启后
+    # 用户还没开口、agent 先要跑宿主命令时,审查器会因为没有任务上下文而拒绝
+    # (fail-closed 是对的,但这里明明有现成的上下文)。系统插进对话的摘要/通报不算。
+    raw_user = [
+        m.get("content") for m in history
+        if m.get("role") == "user" and isinstance(m.get("content"), str)
+        and not session.is_system_message(m)
+    ]
+    ctx.current().user_turns = raw_user[-5:]
     if history:
         # 接回历史后追加一条提示(追加在末尾以保住前缀缓存,详见 _restore_notice)
         messages.append(_restore_notice(len(history)))

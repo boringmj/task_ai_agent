@@ -30,6 +30,7 @@ from ..tools.vm import VM_AUTOSTART
 def cmd_reset(ctx: Context) -> str:
     """清空会话:只留下开头的 system 消息(下一轮开始前记忆会按磁盘刷新),并删掉存档。"""
     # 延迟导入,避免 commands ↔ session / loop 之间成环
+    from .. import ctx as agent_ctx
     from .. import llm, ops, snapshot, tasks
     from ..session import clear_session, current_session_id
 
@@ -47,6 +48,11 @@ def cmd_reset(ctx: Context) -> str:
     except Exception:               # noqa: BLE001 - 分界线画不上不该影响重置
         pass
     llm.reset_title_attempt(sid)    # 新对话可以重新生成标题
+    # 新对话没有旧任务了:审查器的任务范围、命令序列、被拒记录都清掉。
+    # 不清的话,新对话里的宿主命令会拿上一段的用户请求当依据。
+    agent_ctx.current().user_turns.clear()
+    agent_ctx.current().host_history.clear()
+    agent_ctx.current().host_denied.clear()
     # **子 agent 要一起收掉。** 否则它们还挂着:跑着的继续烧 token(花在一段已经不要了
     # 的对话上),干完的继续按「待办」通报进刚清空的新对话 —— 实测就是这个现象。
     note = tasks.clear_for_reset()
@@ -174,6 +180,23 @@ def cmd_switch(ctx: Context) -> str:
                                 note="(新建的)" if creating else "",
                                 scratch=new_scratch),
     })
+    # **审查器的任务范围也要跟着会话走。** 不换的话,新会话里的宿主命令会拿上一段
+    # 对话的用户请求当依据 —— 那是另一个任务的授权,不能沿用。
+    from .. import session as session_mod
+    raw_user = [
+        m.get("content") for m in hist
+        if m.get("role") == "user" and isinstance(m.get("content"), str)
+        and not session_mod.is_system_message(m)
+    ]
+    agent_ctx.current().user_turns = raw_user[-5:]
+    # 授权信封是**按会话**的:切到另一个会话,不该继承上一个会话的 auto/trusted。
+    # 宿主命令的序列记录同理 —— 留着只会让审查器看到另一段任务的铺垫。
+    from ..hostguard import envelope as host_envelope
+    from .host import _sync_info
+    agent_ctx.current().host_envelope = host_envelope.from_env()
+    agent_ctx.current().host_history.clear()
+    agent_ctx.current().host_denied.clear()
+    _sync_info(ctx.messages)
 
     # **先把旧会话的子 agent 停掉。** 它们是在那段对话的上下文里派的活,结果也只通报给
     # 那边;更重要的是 —— 下面 vm_switch_session 会把虚拟机停掉(每会话一块盘),

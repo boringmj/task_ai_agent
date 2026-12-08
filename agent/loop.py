@@ -258,6 +258,12 @@ def _run_turn(user_input: str | None, messages: list[dict], max_steps: int | Non
     if user_input is not None:
         # None = 这一轮不是用户发起的(见 run_pending),别凭空塞一条空的用户消息 ——
         # 那会让模型以为用户说了句空话。
+        if not ctx.current().is_sub:
+            # **原始输入,在前置思考改写之前** —— 宿主命令的审查器要用它判断范围。
+            # 改写后的版本是 agent 的理解,拿它去审等于让 agent 自己作证。
+            turns = ctx.current().user_turns
+            turns.append(user_input)
+            del turns[:-5]
         content = user_input
         # **前置思考只给主 agent,而且只在用户发起时。** 子 agent 拿到的是主 agent 写好的
         # 任务描述,它的歧义处理是 suspend;自动唤醒那一轮没有用户输入,也不该重做一遍。

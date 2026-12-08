@@ -222,6 +222,24 @@ class AgentCtx:
     # 而看的人只会记住状态行。实测就是这么翻车的。
     truncated: bool = False
 
+    # ---- 宿主机命令(host_shell)----
+    # 最近几条**原始**用户消息。审查器拿它判断"这条命令是否越出用户请求"。
+    # 必须存原文、在前置思考改写**之前**存:改写是 agent 的理解,正是要审查的那一面。
+    user_turns: list = field(default_factory=list)
+    # 本次会话的授权信封(见 agent/hostguard/envelope.py)。None = 按环境变量现拼;
+    # `/hostshell` 会把它定下来。工具不能改它 —— 授权只能由用户给。
+    host_envelope: object = None
+    # 执行过的宿主机命令(命令 + 判决),给审查器看"是不是在一步一步铺垫"。
+    host_history: list = field(default_factory=list)
+    # 被拒过的命令(归一化后)。同一条被拒两次就锁死,防换皮重试。
+    host_denied: list = field(default_factory=list)
+    # manual 模式的确认回调(由 cli 注入)。None = 非交互环境,一律拒绝。
+    confirm: object = None
+    # 确认期间 Ctrl+C 的停止信号(threading.Event)。确认在工具线程里跑,主线程收到
+    # 中断后调 cancel 把它置位,否则那个循环会一直挂到 90 秒超时,期间还可能把用户
+    # 接着敲的话当成 y/n 吃掉。
+    host_confirm_stop: object = None
+
     @property
     def is_sub(self) -> bool:
         return self.role == "sub"
