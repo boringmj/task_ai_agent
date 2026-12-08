@@ -202,7 +202,7 @@ def _make_input():
     return inp
 
 
-def _enter_bindings():
+def _enter_bindings(tui=None):
     """Enter 提交、ControlJ(Shift/Ctrl+Enter 映射而来)换行。
 
     `multiline=True` 让 prompt_toolkit 用多行编辑区显示换行;默认的 Enter 在
@@ -214,6 +214,17 @@ def _enter_bindings():
 
     @kb.add("c-m")
     def _submit(event):
+        # **空回车不提交、也不让 prompt 返回**。返回一次,外层循环就会再进一次
+        # `session.prompt()`,终端上就多印一行 `你 >`;一轮正在跑时连按几下回车,
+        # 屏幕立刻变成一排 `你 > ... 正在处理…`。
+        # 确认框例外:空回车仍算拒绝(和旧的 y/n 一致)。
+        if not event.current_buffer.text.strip():
+            if tui is not None and getattr(tui, "confirm", None) is not None:
+                event.current_buffer.validate_and_handle()
+            return
+        # **真实输入一律照常提交**,包括模型响应期间输入的 —— 内容会留在
+        # scrollback 的 `你 > 内容` 行里,不能为了少画一个框把它清掉。
+        # 只清理空输入(上面);轮末不再重开 prompt(见 _watch)。
         event.current_buffer.validate_and_handle()
 
     @kb.add("c-j")
@@ -269,7 +280,7 @@ class TUI:
                     input=_make_input(),
                     # 多行编辑区:换行后输入区会向上长,而不是挤成一行。
                     multiline=True,
-                    key_bindings=_enter_bindings(),
+                    key_bindings=_enter_bindings(self),
                     # 状态放在输入行右侧,而不是底部工具栏:底部栏会把提示符顶到
                     # 屏幕上方、中间留一大片空;右侧只在有事时出现,也不占行。
                     rprompt=self._rprompt,
@@ -351,8 +362,22 @@ class TUI:
             await asyncio.sleep(0.2)
             if not app.is_running:
                 return
-            # **用户正在打字时不让出提示符** —— app.exit() 会丢掉还没提交的输入。
-            # 等他自己回车(或清空)之后再处理后台的事。
+            # **一轮结束时不要退出 prompt。** 退出一次,外层就会再画一行 `你 >`;
+            # 模型响应期间输入过内容时,结束时就会看到两个输入框。这里在 prompt
+            # 还活着的时候把收尾/下一轮做掉:答案从上面滚过,输入行还是同一行。
+            if self.turn is not None and not self.turn.is_alive():
+                if self.pending_commands:
+                    # 指令要改对话/会话,交回外层(run 循环)执行,这里必须让出 prompt。
+                    try:
+                        app.exit(result=_TUI_IDLE)
+                    except Exception:  # noqa: BLE001
+                        pass
+                    return
+                self._drain()
+                self._start_pending_input()
+                self._start_idle_work()
+                continue
+            # 确认请求需要把提示符切成 y/n;用户正在打字时等他提交/清空。
             if self._should_wake() and not self.session.default_buffer.text.strip():
                 try:
                     app.exit(result=_TUI_IDLE)
@@ -361,21 +386,10 @@ class TUI:
                 return
 
     def _should_wake(self) -> bool:
-        """有没有"不该等用户敲回车"的事:本轮结束、确认请求、排队指令、后台通报。"""
+        """还需要让出 prompt 的事:**只剩确认请求**(其余在一轮结束时原地处理)。"""
         if self.confirm is not None:
             return False                 # 正在等 y/n,别把确认提示符踢掉
-        if not _CONFIRM_Q.empty():
-            return True
-        if self.turn is not None:
-            return not self.turn.is_alive()
-        if self.pending_commands:
-            return True
-        if ctx.current().pending_input:
-            return True
-        try:
-            return cli._has_pending_work()
-        except Exception:  # noqa: BLE001 - 判断失败就当没有,别把循环弄崩
-            return False
+        return not _CONFIRM_Q.empty()
 
     def _drain(self) -> None:
         """本轮已经结束就收线。**输入不在这里接** —— 先让排队指令跑完。"""
@@ -456,6 +470,34 @@ class TUI:
 
     # ---------------------------------------------------------------- 输入分发
 
+    def _submit_mid_turn(self, text: str) -> None:
+        """一轮正在跑时收到的话/指令:不退出 prompt,只排进对应队列。
+
+        由 key binding 直接调用(正常路径),`_submit` 也用它兜住注入的 session。
+        """
+        raw = (text or "").rstrip()
+        if not raw.strip():
+            return
+        tid = tasks.attached()
+        # 接管状态下,**不带头斜杠的话就是说给那个子 agent 的**。
+        if tid and not raw.lstrip().startswith("/"):
+            cli.console.print(tasks.tell(tid, raw), style="dim")
+            return
+        if raw.strip().lower() in cli._EXIT_WORDS:
+            raw = "/exit"
+        if raw.lstrip().startswith("/"):
+            # 指令要改对话/会话/模式,不能和正在跑的一轮并发改。先排队;
+            # /exit 额外先把这一轮停下来,不然要等它自然结束才能退。
+            self.pending_commands.append(raw)
+            if raw.startswith("/exit"):
+                self._cancel()
+            cli.console.print("(指令已排队,本轮结束后执行)", style="dim")
+            return
+        # 交给模型的原话,**在下一个安全点**由 loop._take_pending 插进对话。
+        # 不能直接往 messages 里塞:它可能正卡在 tool 配对中间。
+        ctx.current().pending_input.append(raw)
+        cli.console.print("(已收到,下一步送达;Ctrl+C 停下这一轮)", style="dim")
+
     def _submit(self, text: str) -> None:
         raw = (text or "").rstrip()
         if not raw.strip():
@@ -463,40 +505,25 @@ class TUI:
         # 一轮刚好在这行提交前结束:先把状态收干净,这行才不会当成"上一轮的输入"。
         if self.turn is not None and not self.turn.is_alive():
             self._drain()
+        if self.turn is not None:
+            # 绝大多数轮内输入已经由 key binding 消费;这里是注入 session /
+            # 默认绑定的兜底路径。
+            self._submit_mid_turn(raw)
+            return
 
         tid = tasks.attached()
-        # 接管状态下,**不带头斜杠的话就是说给那个子 agent 的**(和旧 REPL 一致)。
         if tid and not raw.lstrip().startswith("/"):
             cli.console.print(tasks.tell(tid, raw), style="dim")
             return
-        # 裸敲的 exit / quit 当成 /exit —— 但要在接管判断之后,否则接管时没法给
-        # 子 agent 发一句 "exit"。
         if raw.strip().lower() in cli._EXIT_WORDS:
             raw = "/exit"
-
-        is_cmd = raw.lstrip().startswith("/")
-        if is_cmd:
-            if self.turn is not None:
-                # 指令要改对话/会话/模式,不能和正在跑的一轮并发改。先排队;
-                # /exit 额外先把这一轮停下来,不然要等它自然结束才能退。
-                self.pending_commands.append(raw)
-                if raw.startswith("/exit"):
-                    self._cancel()
-                cli.console.print("(指令已排队,本轮结束后执行)", style="dim")
-                return
+        if raw.lstrip().startswith("/"):
             handled, should_exit = cli._handle_command(raw, self.messages)
             if should_exit:
                 self.exit = True
             elif not handled:
                 # 像 `/reports/x.md 看一下` 这种:不是指令,是一句话。
                 self._start_turn(raw)
-            return
-
-        if self.turn is not None:
-            # 交给模型的原话,**在下一个安全点**由 loop._take_pending 插进对话。
-            # 不能直接往 messages 里塞:它可能正卡在 tool 配对中间。
-            ctx.current().pending_input.append(raw)
-            cli.console.print("(已收到,下一步送达;Ctrl+C 停下这一轮)", style="dim")
             return
         self._start_turn(raw)
 

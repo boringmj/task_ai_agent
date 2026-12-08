@@ -150,6 +150,31 @@ def test_shift_and_ctrl_enter_become_newline():
     assert [str(k.key) for k in keys] == ["Keys.ControlM"], "普通 Enter 必须仍是提交"
 
 
+def test_empty_enter_does_not_return_from_the_prompt():
+    """空回车要原地吞掉;返回一次就会在外层再画一行 `你 >`。"""
+    from prompt_toolkit import PromptSession
+    from prompt_toolkit.input import create_pipe_input
+    from prompt_toolkit.output import DummyOutput
+
+    with create_pipe_input() as inp:
+        s = PromptSession(input=inp, output=DummyOutput(), multiline=True,
+                          key_bindings=tui._enter_bindings())
+        box: dict = {}
+
+        def work():
+            box["v"] = s.prompt("> ")
+
+        th = threading.Thread(target=work, daemon=True)
+        th.start()
+        time.sleep(0.2)
+        inp.send_text("\r")          # 空回车:不该结束 prompt
+        time.sleep(0.3)
+        inp.send_text("abc\r")
+        th.join(2)
+
+    assert box.get("v") == "abc"
+
+
 def test_enter_submits_and_control_j_inserts_a_newline():
     """绑定层:多行编辑区里 c-m 提交、c-j 换行。"""
     from prompt_toolkit import PromptSession
@@ -173,6 +198,112 @@ def test_enter_submits_and_control_j_inserts_a_newline():
         th.join(2)
 
     assert box.get("v") == "abc\ndef"
+
+
+def test_watcher_finishes_a_turn_without_reopening_the_prompt(monkeypatch):
+    """轮末的 drain / 下一轮都在 prompt 里做,不能 app.exit(那会多一行 `你 >`)。"""
+    import asyncio
+
+    t = tui.TUI([], "s")
+
+    class _Dead:
+        def is_alive(self):
+            return False
+
+        def join(self):
+            pass
+
+    t.turn = _Dead()
+    calls = []
+
+    def drain():
+        calls.append("drain")
+        t.turn = None
+
+    monkeypatch.setattr(t, "_drain", drain)
+    monkeypatch.setattr(t, "_start_pending_input", lambda: calls.append("pending"))
+    monkeypatch.setattr(t, "_start_idle_work", lambda: calls.append("idle"))
+
+    class _App:
+        def __init__(self):
+            self.is_running = True
+            self.exits = []
+
+        def exit(self, result=None):
+            self.exits.append(result)
+            self.is_running = False
+
+    app = _App()
+
+    async def scenario():
+        task = asyncio.create_task(t._watch(app))
+        await asyncio.sleep(0.3)
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+
+    asyncio.run(scenario())
+    assert calls == ["drain", "pending", "idle"]
+    assert app.exits == [], "轮末不该退出 prompt"
+
+
+def test_watcher_yields_for_queued_commands(monkeypatch):
+    import asyncio
+
+    t = tui.TUI([], "s")
+
+    class _Dead:
+        def is_alive(self):
+            return False
+
+        def join(self):
+            pass
+
+    t.turn = _Dead()
+    t.pending_commands.append("/help")
+
+    class _App:
+        def __init__(self):
+            self.is_running = True
+            self.exits = []
+
+        def exit(self, result=None):
+            self.exits.append(result)
+            self.is_running = False
+
+    app = _App()
+    asyncio.run(t._watch(app))
+    assert app.exits == [tui._TUI_IDLE]
+    assert t.pending_commands == ["/help"], "指令要留给外层执行"
+
+
+def test_mid_turn_real_input_is_still_submitted(monkeypatch):
+    """模型在跑时输入的真实内容照常提交,不能为了少画框把它清掉。"""
+    from prompt_toolkit import PromptSession
+    from prompt_toolkit.input import create_pipe_input
+    from prompt_toolkit.output import DummyOutput
+
+    _quiet(monkeypatch)
+    t = tui.TUI([], "s")
+    t.turn = _Alive()
+
+    with create_pipe_input() as inp:
+        s = PromptSession(input=inp, output=DummyOutput(), multiline=True,
+                          key_bindings=tui._enter_bindings(t))
+        box: dict = {}
+
+        def work():
+            box["v"] = s.prompt("> ")
+
+        th = threading.Thread(target=work, daemon=True)
+        th.start()
+        time.sleep(0.2)
+        inp.send_text("补充\r")
+        th.join(2)
+
+    assert box.get("v") == "补充", "真实输入被清掉了"
 
 
 # ============================== 输入路由 ==============================
@@ -457,23 +588,27 @@ def test_the_whole_loop_works_through_a_pipe(monkeypatch):
     assert seen == ["你好"], "提交的话没有进后台一轮"
 
 
-def test_should_wake_for_queued_commands_and_finished_turns(monkeypatch):
+def test_should_wake_only_for_confirm_requests(monkeypatch):
+    """一轮结束/排队指令都在 prompt 里原地处理,只有确认请求需要让出 prompt。"""
     monkeypatch.setattr(cli, "_has_pending_work", lambda: False)
     t = tui.TUI([], "s")
     assert t._should_wake() is False
 
     t.pending_commands.append("/help")
-    assert t._should_wake() is True
+    assert t._should_wake() is False, "指令等一轮结束再处理,不该踢掉 prompt"
 
     t.pending_commands.clear()
     t.turn = _Alive()
-    assert t._should_wake() is False, "一轮还在跑,别踢提示符"
+    assert t._should_wake() is False
 
     class _Dead:
         def is_alive(self):
             return False
 
     t.turn = _Dead()
+    assert t._should_wake() is False, "轮末收尾在 prompt 里做,不重开输入框"
+
+    tui._CONFIRM_Q.put(tui._Confirm(title="t", body="b", deadline=time.time() + 5))
     assert t._should_wake() is True
 
     t.confirm = tui._Confirm(title="t", body="b", deadline=time.time() + 5)
