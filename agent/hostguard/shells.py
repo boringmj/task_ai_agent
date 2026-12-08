@@ -148,13 +148,14 @@ def kill_tree(pid: int) -> None:
         pass
 
 
-def popen_kwargs() -> dict:
-    """启动宿主命令的公共参数:无窗口、独立进程组、stdin 断开。"""
-    kw = {
-        "stdin": subprocess.DEVNULL,
-        "stdout": subprocess.PIPE,
-        "stderr": subprocess.PIPE,
-    }
+def _process_kwargs() -> dict:
+    """启动宿主进程的公共部分:无窗口、独立进程组/会话、stdin 断开。
+
+    **独立进程组是为了能整组杀掉**(见 kill_tree)。它同时意味着 Ctrl+C 不会顺带
+    打到后台命令上 —— 后台任务该不该停由用户/主 agent 决定,不该由终端的一次中断
+    替他们决定。
+    """
+    kw = {"stdin": subprocess.DEVNULL}
     if os.name == "nt":
         kw["creationflags"] = (
             getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -162,6 +163,27 @@ def popen_kwargs() -> dict:
         )
     else:
         kw["start_new_session"] = True
+    return kw
+
+
+def popen_kwargs() -> dict:
+    """前台命令的启动参数:两条输出管道分开收。"""
+    kw = _process_kwargs()
+    kw.update(stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    return kw
+
+
+def background_popen_kwargs() -> dict:
+    """后台命令的启动参数:stdout/stderr 合流成一条管道,由读取线程持续抽走。
+
+    **必须有人持续读**:管道写满(Windows 约 64KB)之后,子进程会卡在 write 上,
+    表现成"服务莫名其妙不动了"。读取线程把输出抽到日志文件里,顺带解决这个问题。
+    """
+    # **保留默认缓冲**:读取线程要用 `read1` 才拿得到「现在已到达」的数据。
+    # 设成 bufsize=0 会拿到裸 FileIO,它的 read(n) 会一直等满 n 字节 —— 一个安静的服务
+    # 要等到退出或攒够 64KB,日志和通知就都成了摆设。
+    kw = _process_kwargs()
+    kw.update(stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     return kw
 
 

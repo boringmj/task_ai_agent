@@ -134,6 +134,19 @@ def _inject_notices(messages: list[dict]) -> None:
         })
         _persist(messages[-1])
 
+    # 宿主机后台命令跑完了。和子 agent 的通报同一个模型:它是待办,不是背景信息。
+    # 先注入、再标记已通报 —— 标记放前面的话,注入失败就永远丢了。
+    from .hostguard import jobs as host_jobs
+    finished = host_jobs.pending_notices()
+    for job in finished:
+        messages.append({
+            "role": "user",
+            "content": session_tag() + " " + host_jobs.notice_text(job),
+        })
+        _persist(messages[-1])
+    if finished:
+        host_jobs.mark_notified(finished)
+
 
 def _take_pending(messages: list[dict]) -> None:
     """把半路插给**当前 agent** 的话,在安全点追加进对话。
@@ -174,6 +187,14 @@ def reconcile_announced(messages: list[dict]) -> None:
     反过来说,**历史里没有**那条通报(被 /reset 清过、或者本来就是新会话),就照报不误 ——
     主 agent 确实不知道这件事。
     """
+    # 后台命令的通报也可能被压缩吃掉 —— 同一个道理,它是待办,要重报。
+    # **单独一层 try**:没有子 agent 任务时下面会提前 return,不能让它把这块也跳掉。
+    try:
+        from .hostguard import jobs as host_jobs
+        host_jobs.reconcile_announced(messages)
+    except Exception:  # noqa: BLE001
+        pass
+
     try:
         from . import tasks
         # **必须带上已经通报过的那些** —— 这里要干的正是把它们的状态**重算一遍**
@@ -215,10 +236,16 @@ def run_pending(messages: list[dict], max_steps: int | None = None) -> str | Non
 
 
 def _has_notices() -> bool:
-    """有没有等着主 agent 处理的子 agent。"""
+    """有没有等着主 agent 处理的事(子 agent 结果 / 后台命令结束)。"""
     try:
         from . import tasks
-        return bool(tasks.needs_attention())
+        if tasks.needs_attention():
+            return True
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        from .hostguard import jobs
+        return jobs.has_pending()
     except Exception:  # noqa: BLE001
         return False
 

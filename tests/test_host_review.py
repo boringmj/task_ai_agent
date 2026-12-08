@@ -68,6 +68,26 @@ def test_invalid_json_fails_closed(monkeypatch):
     assert got.available is False
 
 
+def test_bad_output_is_retried_once_and_can_recover(monkeypatch):
+    """第一次输出坏掉是技术故障:审查器内部重试一次,别让 agent 去撞第二次。"""
+    replies = [_Resp("不是 JSON"), _Resp(
+        json.dumps({"verdict": "allow", "scope_evidence": "清理构建产物",
+                    "reason": "符合请求"}))]
+    calls = []
+
+    def fake(messages, model):
+        calls.append(messages)
+        return replies.pop(0)
+
+    monkeypatch.setattr(R, "_call_model", fake)
+    with ctx.use(_ctx()):
+        got = R.review("Remove-Item -Recurse -Force build", "清理构建产物",
+                       ROOT, _env(), _info(), _findings())
+    assert len(calls) == 2
+    assert got.verdict == "allow"
+    assert "JSON" in calls[1][-1]["content"]
+
+
 def test_model_exception_fails_closed(monkeypatch):
     def boom(messages, model):
         raise TimeoutError("timeout")

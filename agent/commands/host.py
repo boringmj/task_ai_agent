@@ -11,7 +11,7 @@ from pathlib import Path
 
 from . import Context, command
 from ..core import ROOT
-from ..hostguard import audit
+from ..hostguard import audit, jobs
 from ..hostguard import envelope as he
 from ..hostguard import shells
 
@@ -43,10 +43,12 @@ def _sync_info(messages: list[dict]) -> None:
 
 def _status(env: he.Envelope) -> str:
     spec = shells.detect()
+    running = sum(1 for j in jobs.list_current(limit=500) if j.running())
     lines = [
         f"宿主机命令:{env.mode}",
         f"平台:{spec.label}({spec.dialect})",
         f"授权范围:{env.describe()}",
+        f"后台命令:{running} 个运行中",
         "",
         "模式说明:",
         "  off      关闭(默认)",
@@ -56,11 +58,14 @@ def _status(env: he.Envelope) -> str:
         "",
         "命令:",
         "  /hostshell manual|auto|trusted   切换模式",
-        "  /hostshell off                   关闭",
+        "  /hostshell off                   关闭(并停掉后台命令)",
         "  /hostshell dirs <路径;[路径]>     设置可写目录",
         "  /hostshell dirs reset            恢复为工作区",
         "  /hostshell network on|off        允许/禁止联网命令",
         "  /hostshell review on|off         auto 模式下是否启用 AI 审查",
+        "  /hostshell jobs                  列出本会话的后台命令",
+        "  /hostshell out <id> [行数]        查看某个后台命令的输出",
+        "  /hostshell kill <id>             停止某个后台命令",
         "  /hostshell log [条数]            查看最近的宿主机命令审计",
     ]
     return "\n".join(lines)
@@ -77,6 +82,8 @@ def _log(args: str) -> str:
     lines = [f"最近 {len(entries)} 条宿主机命令记录(时间正序):"]
     for e in entries:
         head = f"{e.get('ts', '?')} [{e.get('mode', '?')}] {e.get('verdict', '?')}"
+        if e.get("job_id"):
+            head += f" {e['job_id']}"
         if e.get("decision"):
             head += f" ({e['decision']})"
         lines.append(head)
@@ -100,6 +107,9 @@ def _log(args: str) -> str:
         "/hostshell dirs reset            恢复为工作区\n"
         "/hostshell network on|off        允许/禁止联网命令\n"
         "/hostshell review on|off         auto 模式下是否启用 AI 审查\n"
+        "/hostshell jobs                  列出本会话的后台命令\n"
+        "/hostshell out <id> [行数]        查看某个后台命令的输出\n"
+        "/hostshell kill <id>             停止某个后台命令\n"
         "/hostshell log [条数]            查看最近的宿主机命令审计\n"
         "\n"
         "auto 模式不会停下来等你:规则或审查拒绝时,命令直接不执行,理由返回给 agent。\n"
@@ -120,7 +130,10 @@ def cmd_hostshell(c: Context) -> str:
     if action == "off":
         he.set_envelope(replace(env, mode="off"))
         _sync_info(c.messages)
-        return "宿主机命令已关闭。"
+        # 关掉宿主机命令却留着一堆后台进程,等于关了个寂寞 —— 一并停掉。
+        stopped = jobs.clear_all()
+        note = f"已停止 {stopped} 个后台命令。" if stopped else ""
+        return "宿主机命令已关闭。" + note
     if action in ("manual", "auto", "trusted"):
         new = he.set_envelope(replace(env, mode=action))
         _sync_info(c.messages)
@@ -175,6 +188,30 @@ def cmd_hostshell(c: Context) -> str:
         new = he.set_envelope(replace(env, review=(arg.lower() == "on")))
         _sync_info(c.messages)
         return f"AI 审查已{'开启' if new.review else '关闭'}。\n{new.describe()}"
+    if action == "jobs":
+        items = jobs.list_current()
+        if not items:
+            return ("本会话没有后台命令。agent 用 host_shell(background=true) 启动的"
+                    "常驻命令会出现在这里。")
+        return ("本会话的后台命令(旧 → 新):\n"
+                + "\n".join(jobs.describe(j) for j in items)
+                + "\n\n看输出:/hostshell out <id>;停止:/hostshell kill <id>。")
+    if action == "out":
+        parts = arg.split()
+        if not parts:
+            return "用法:/hostshell out <id> [行数]"
+        job = jobs.get(parts[0])
+        if job is None:
+            return f"当前会话没有 {parts[0]} 这个后台命令。用 /hostshell jobs 看现有任务。"
+        try:
+            rows = int(parts[1]) if len(parts) > 1 else 80
+        except ValueError:
+            rows = 80
+        return jobs.log_text(job, lines=rows)
+    if action == "kill":
+        if not arg:
+            return "用法:/hostshell kill <id>"
+        return jobs.kill_id(arg.split()[0])
     if action == "log":
         return _log(arg)
     return "不认识的子命令。\n\n" + _status(env)

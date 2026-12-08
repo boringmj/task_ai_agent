@@ -151,6 +151,26 @@ def set_envelope(env: Envelope) -> Envelope:
     return fixed
 
 
+# **按会话记住用户给过的授权。** `/switch` 会换到另一段对话,而授权是用户针对那段
+# 对话做的决定 —— 切走再切回来不该悄悄退回 .env 默认值(默认是 off)。只在进程内记;
+# 重启后回到 `.env` 的启动默认,重新由用户点开。
+_SESSION_ENVELOPES: dict[str, Envelope] = {}
+
+
+def remember_for_session(sid: str, env: Envelope | None = None) -> None:
+    """把当前(或指定)信封记在会话名下。切换前调用。"""
+    if not sid:
+        return
+    _SESSION_ENVELOPES[sid] = (env or current()).normalized()
+
+
+def for_session(sid: str, default: Envelope | None = None) -> Envelope:
+    """取会话记住的信封;没记过就退回 `default`(通常是 `.env` 的启动默认)。"""
+    if sid and sid in _SESSION_ENVELOPES:
+        return _SESSION_ENVELOPES[sid]
+    return default or from_env()
+
+
 def prompt_section(env: Envelope | None = None) -> str:
     """注入系统提示词的那段宿主机事实 —— 模型写命令前得知道自己在哪种方言里。"""
     env = env or current()
@@ -166,5 +186,8 @@ def prompt_section(env: Envelope | None = None) -> str:
         "- `host_shell` 只用于**容器或虚拟机做不到的宿主机操作**。`ls`、`cat`、`grep`、"
         "`find` 这类容器里就有的简单命令**不要**走宿主机 —— 宿主机每条命令都要过规则和"
         "审查,慢且费钱。\n"
+        "- 需要常驻的开发服务器/监听进程,用 `host_shell(..., background=true)` 交给工具"
+        "托管;**不要自己写 `Start-Process`/`nohup`/`&`**。后台命令用 `host_job` 看输出、"
+        "停止;跑完会通知你,本进程退出时会被一并终止。\n"
         "- 宿主机命令被拒绝不是故障:不要换写法绕过,按拒绝理由改道或如实报告。"
     )

@@ -53,6 +53,10 @@ def cmd_reset(ctx: Context) -> str:
     agent_ctx.current().user_turns.clear()
     agent_ctx.current().host_history.clear()
     agent_ctx.current().host_denied.clear()
+    # **后台宿主机命令也要收掉。** 它们是上一段对话的活,继续跑只会写进一个没人再读的
+    # 上下文,而且它们跑完的通报会落进刚清空的新对话。
+    from ..hostguard import jobs
+    stopped_bg = jobs.clear_session(sid)
     # **子 agent 要一起收掉。** 否则它们还挂着:跑着的继续烧 token(花在一段已经不要了
     # 的对话上),干完的继续按「待办」通报进刚清空的新对话 —— 实测就是这个现象。
     note = tasks.clear_for_reset()
@@ -60,8 +64,10 @@ def cmd_reset(ctx: Context) -> str:
     # 只声明"会话被重置了"这个事实。虚拟机没跟着重置、要不要提醒用户 —— 那是 VM 那边
     # 的事,由 cli 接上(见 commands/__init__.py 里 events 的说明)。
     ctx.events.add("session_reset")
+    bg_note = f"已停止 {stopped_bg} 个后台命令。" if stopped_bg else ""
     return ("会话已重置(文件与长期记忆未动;旧操作账和旧快照保留,"
-            "/ops all、/snap all 仍可查)。" + (f" {note}" if note else ""))
+            "/ops all、/snap all 仍可查)。" + (f" {bg_note}" if bg_note else "")
+            + (f" {note}" if note else ""))
 
 
 @command(
@@ -190,10 +196,12 @@ def cmd_switch(ctx: Context) -> str:
     ]
     agent_ctx.current().user_turns = raw_user[-5:]
     # 授权信封是**按会话**的:切到另一个会话,不该继承上一个会话的 auto/trusted。
-    # 宿主命令的序列记录同理 —— 留着只会让审查器看到另一段任务的铺垫。
+    # 但切**回来**时得恢复那段对话里用户给过的授权 —— 否则用户设的 auto 会在一次
+    # 无关的切换后悄悄变回 off。只在进程内记;重启回到 `.env` 默认。
     from ..hostguard import envelope as host_envelope
     from .host import _sync_info
-    agent_ctx.current().host_envelope = host_envelope.from_env()
+    host_envelope.remember_for_session(cur, agent_ctx.current().host_envelope)
+    agent_ctx.current().host_envelope = host_envelope.for_session(target)
     agent_ctx.current().host_history.clear()
     agent_ctx.current().host_denied.clear()
     _sync_info(ctx.messages)
@@ -206,6 +214,10 @@ def cmd_switch(ctx: Context) -> str:
     # **标成"中断"而不是"关闭"**:它是能接着干的,只是现在不该干 —— 之后切回这个会话,
     # 主 agent 会被问到这件事,可以 resume 让它继续。切走 ≠ 丢弃。
     stopped = tasks.stop_for_switch(cur)
+    # 后台宿主机命令也跟着**旧会话**停:它们输出进的是旧会话的账,切换后这边既看不到
+    # 也不该继续让它们占着端口/文件。等切回去再让 agent 重新起。
+    from ..hostguard import jobs
+    stopped_bg = jobs.clear_session(cur)
     vm_switch_session()          # 每会话一块盘,换会话就得换 VM(收掉旧的、清转发)
     # 请终端把刚切到的这段历史重放出来。指令的返回值只是一行文本,打不了对话,
     # 所以照旧只声明事实、由 cli 那层去重放(和 session_reset 一个套路)。
@@ -219,7 +231,10 @@ def cmd_switch(ctx: Context) -> str:
     stop_note = (f"原会话还有 {stopped} 个子 agent 在跑,已经通知它们停 —— "
                  f"它们会在当前这一步做完之后停下(标成「中断」,切回去可以接着做)。"
                  if stopped else "")
-    return f"{kind}会话 {target}({note}),{vm_note}" + (f" {stop_note}" if stop_note else "")
+    bg_note = (f"已停止原会话的 {stopped_bg} 个后台命令。" if stopped_bg else "")
+    return (f"{kind}会话 {target}({note}),{vm_note}"
+            + (f" {stop_note}" if stop_note else "")
+            + (f" {bg_note}" if bg_note else ""))
 
 
 @command(

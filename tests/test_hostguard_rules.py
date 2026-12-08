@@ -294,3 +294,89 @@ def test_may_write_covers_git_apply():
     assert may_write(analyze("git apply fix.patch", "posix"))
     assert may_write(analyze("git cherry-pick abc", "posix"))
     assert not may_write(analyze("git status", "posix"))
+
+
+# ============================== 绕过回归 ==============================
+# 下面这些全是「外层看起来无害,真命令藏在分组/启动器/命令替换里」的写法。
+
+BYPASS_BLOCK = [
+    ("(rm -rf *)", "posix"),
+    ("{ rm -rf *; }", "posix"),
+    ("if true; then rm -rf *; fi", "posix"),
+    ("time rm -rf *", "posix"),
+    ("timeout 5 rm -rf *", "posix"),
+    ("nice -n 10 rm -rf *", "posix"),
+    ("FOO=1 rm -rf *", "posix"),
+    ("env FOO=1 rm -rf *", "posix"),
+    ('echo "$(rm -rf *)"', "posix"),
+    ('echo "`rm -rf *`"', "posix"),
+    ("python3.12 -c \"print(1)\"", "posix"),
+    ("pypy3 -c \"print(1)\"", "posix"),
+]
+
+
+def test_env_without_a_command_is_not_allowlisted():
+    """`env -0` 是导出环境变量,不能被剥成空、更不能落进 ALLOW。"""
+    for command in ("env", "env -0", "env FOO=1"):
+        level, findings = _verdict(command, "posix")
+        assert level == REVIEW, (command, findings)
+
+
+@pytest.mark.parametrize("command,dialect", BYPASS_BLOCK)
+def test_grouping_and_launcher_bypasses_are_blocked(command, dialect):
+    level, findings = _verdict(command, dialect)
+    assert level == BLOCK, (command, findings)
+
+
+def test_cp_target_directory_is_checked():
+    level, findings = _verdict("cp -t C:/SomewhereElse copy.txt", "posix")
+    assert level == DENY, findings
+    assert any(f.rule == "HS-PATH-001" for f in findings)
+
+
+def test_mkdir_leading_switch_does_not_hide_second_target():
+    level, findings = _verdict("mkdir work C:/Windows/Temp/x", "posix")
+    assert level == BLOCK, findings
+    assert any(f.rule == "HS-PATH-002" for f in findings)
+
+
+def test_git_clone_url_without_destination_is_not_a_write():
+    level, findings = _verdict("git clone https://example.com/x.git", "posix")
+    assert level != DENY and level != BLOCK, findings
+
+
+def test_git_clone_option_value_is_not_destination():
+    level, findings = _verdict(
+        "git clone -b main https://example.com/x.git", "posix")
+    assert level != DENY and level != BLOCK, findings
+
+
+def test_git_clone_explicit_destination_is_checked():
+    level, findings = _verdict(
+        "git clone https://example.com/x.git C:/Windows/Temp/x", "posix")
+    assert level == BLOCK, findings
+    assert any(f.rule == "HS-PATH-002" for f in findings)
+
+
+def test_null_sinks_are_not_writes():
+    for command, dialect in (
+            ("ls -la > /dev/null", "posix"),
+            ("Get-ChildItem -Recurse 2>$null", "powershell")):
+        level, findings = _verdict(command, dialect)
+        assert level == ALLOW, (command, findings)
+
+
+def test_obfuscation_words_in_read_commands_are_not_blocked():
+    for command, dialect in (
+            ('grep -r "iex" scripts/', "posix"),
+            ("Get-Content add-type.md", "powershell"),
+            ("Select-String -Pattern 'Add-Type' notes.md", "powershell")):
+        level, findings = _verdict(command, dialect)
+        assert level != BLOCK, (command, findings)
+
+
+def test_may_write_covers_build_runners():
+    from agent.hostguard.rules import may_write
+    assert may_write(analyze("npm run build", "posix"))
+    assert may_write(analyze("make all", "posix"))
+    assert may_write(analyze("sed -i s/a/b/ x.txt", "posix"))

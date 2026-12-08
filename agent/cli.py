@@ -208,10 +208,16 @@ _IDLE_POLL = 0.4
 
 
 def _has_pending_work() -> bool:
-    """有没有"不用等用户、现在就能处理"的事(后台子 agent 出结果了)。"""
+    """有没有"不用等用户、现在就能处理"的事(子 agent 或后台命令出结果了)。"""
     try:
-        return bool(tasks.needs_attention())
+        if tasks.needs_attention():
+            return True
     except Exception:  # noqa: BLE001 - 判断失败不该拦住读输入
+        pass
+    try:
+        from .hostguard import jobs
+        return jobs.has_pending()
+    except Exception:  # noqa: BLE001
         return False
 
 
@@ -457,6 +463,15 @@ def _make_stdio_forgiving() -> None:
 
 
 def _on_exit() -> None:
+    # **先停后台宿主机命令,再拍最后一张快照。** 顺序反过来的话,快照拍完它们还在
+    # 往工作区写,最后那几笔就落在快照之外了。停的时候只等一小会儿(见 jobs.shutdown),
+    # 不为一个赖着不退的进程把退出拖住。
+    try:
+        from .hostguard import jobs
+        jobs.shutdown()
+    except Exception:  # noqa: BLE001 - 收尾失败不该阻止退出
+        pass
+
     # 退出前补拍最后一张快照 —— 后台子 agent 可能在用户最后一次敲键盘**之后**还改过
     # 文件,那些改动不会再有轮末快照了,这儿补上(force 绕过"本轮动过文件"的门控,
     # 因为最后那一轮可能什么都没动)。尽力而为,失败不该阻止退出。
@@ -788,7 +803,7 @@ def _session_loop() -> None:
                 # 提示符后面可能已经有用户打了一半的字 —— 先换行,让这一块自成一段,
                 # 免得我们的输出和他的输入糊在同一行上。
                 console.print()
-                console.print("(后台子 agent 有结果,主 agent 主动处理)", style="dim")
+                console.print("(后台任务有结果,主 agent 主动处理)", style="dim")
                 # **这条分支必须和用户发起的那条走同一个受保护的入口** ——
                 # 原来它裸着:在这里按 Ctrl+C 会一路穿到最外层兜底,直接退出程序。
                 _run_turn(messages, None)

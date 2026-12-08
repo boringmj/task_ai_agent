@@ -42,7 +42,7 @@
 | **成本可见** | `/tokens` 看上下文 / 本轮 / 本会话三段用量与缓存命中;子 agent 的账单独记 |
 | **能改文件** | 行区间读取、行级编辑、写作前有体积护栏、删除进回收站可还原 |
 | **能看屏幕** | 截图、点击、键入、拖拽(直接作用于真实桌面,默认最克制的一类) |
-| **宿主机命令** | `host_shell`(默认关闭):授权目录 + 静态规则 + AI 审查 + 审计;自动模式拒绝时不阻塞 |
+| **宿主机命令** | `host_shell`(默认关闭):授权目录 + 静态规则 + AI 审查 + 审计;自动模式拒绝时不阻塞;后台常驻命令有生命周期与完成通知 |
 | **联网** | 默认走 DeepSeek 官方 Search / Fetch(网页转结构化 Markdown,官方不可用时回退本地抓取);第三方搜索/抓取作为可配置替代;另有下载、git |
 
 ## 快速开始
@@ -100,8 +100,8 @@ agent/                  agent 本体(包)
   tasks.py              子 agent:派活、挂起、验收、用量累加
   skills.py             技能发现与三级加载
   prompts.py            提示词装载(变量替换不做 str.format)
-  tools/                52 个工具,一个领域一个文件
-  hostguard/            宿主机命令的护栏:授权信封、静态规则、AI 审查、审计
+  tools/                53 个工具,一个领域一个文件
+  hostguard/            宿主机命令的护栏:授权信封、静态规则、AI 审查、审计、后台任务生命周期
   commands/             终端指令(/tokens、/subtasks …)
 prompts/                所有写给模型的文本,一个用途一个 .md
 skills/                 技能(一个目录一份 SKILL.md)
@@ -158,7 +158,7 @@ sessions/               会话数据:对话历史 + 操作审计 + 每轮快照 
 改的。所以写范围要划开、几个并排的活不许重叠,重叠直接拒。删除**单独**一个开关(删掉的
 东西改不回来,不该跟「写」共用权限)。范围之外它改不了:容器挂载与路径检查一起兜住。
 
-## 工具(52 个)
+## 工具(53 个)
 
 `主+子` = 两种角色都能调;`仅主` = 只有主 agent 有(危险的、管终端的、管子 agent 的)。
 
@@ -166,7 +166,7 @@ sessions/               会话数据:对话历史 + 操作审计 + 每轮快照 
 | --- | --- |
 | **文件** (11) | `read_file` `write_file` `append_file` `edit_lines` `insert_lines` `move_file` `list_files` `find_files` `grep_files` `get_current_directory` `get_current_time` |
 | **容器** (2) | `run_python` `run_command` —— 一次性容器,执行完即销毁 |
-| **宿主机** (1) | `host_shell`(仅主)—— 在宿主机上跑 PowerShell/bash;默认关闭,由 `/hostshell` 授权 |
+| **宿主机** (2) | `host_shell`、`host_job`(仅主)—— 在宿主机上跑 PowerShell/bash;默认关闭,由 `/hostshell` 授权。后台常驻命令用 `background=true`,`host_job` 看输出/停止 |
 | **虚拟机** (10) | `vm_start` `vm_status` `vm_run` `vm_push` `vm_pull` `vm_fetch` `vm_tcp` `vm_tunnel` `vm_tunnel_stop` `vm_ssh_login` |
 | **子 agent** (5) | `dispatch_task` `task_status` `finish_task` `resume_task`(仅主)、`suspend`(仅子) |
 | **回收站** (4) | `delete_file` `delete_dir` `restore_file` `purge_trash`(仅主) |
@@ -383,11 +383,20 @@ git -C workspace config --local --get-regexp \
 - **AI 审查**只处理规则认不出的灰区。它拿到的是**原始用户消息**(当前轮 + 最近两条)、
   命令、最近命令序列、授权信封、静态结论和脚本内容;不拿完整对话、不拿工具输出、不拿
   agent 的思维链。它只能收紧,不能放宽:确定性拒绝它翻不了;它说 allow 也可能被硬规则拦。
-  超时、格式错误、网络失败一律按拒绝处理。
+  超时、格式错误、网络失败一律按拒绝处理。**技术故障和内容拒绝分开算**:输出坏掉时
+  审查器内部先重试一次;仍没有可用结论就回一条「技术故障」,不计入拒锁,也不诱导
+  agent 拿同一条命令重试(否则第二次失败会被误判成「被拒两次」锁死)。
 - **拒绝不阻塞**:auto 模式下命令直接不执行,理由回给 agent;它补充 `justify` 只能重试
   一次,同一条命令被拒两次就锁死。manual 模式才弹确认,90 秒无响应按拒绝。
 - **审计**:每次调用记在 `.agent-state/<工作区>/host-shell/<会话>.jsonl`(不在工作区),
   记命令、规则、审查结论、退出码、耗时;`/hostshell log` 翻得到。
+- **后台常驻**:开发服务器、监听进程、长任务用 `host_shell(..., background=true)`。
+  工具给每条命令一个 id(`bg1`),收走它的 stdout/stderr(落盘有上限),跑完把结果
+  **通知主 agent**;主 agent 用 `host_job` 看输出/停止,用户用 `/hostshell jobs`、
+  `/hostshell out <id>`、`/hostshell kill <id>` 也能管。会话重置/切换、`/hostshell off`、
+  程序退出时整批停掉。**不允许在后台命令里自己写 `Start-Process`/`nohup`/`&`** ——
+  那会把进程从工具手里摘走,工具就管不到它的退出码、输出和进程树了。网络关闭时,
+  起服务/监听端口按联网处理,审查器会拒绝 —— 要跑本地服务先 `/hostshell network on`。
 
 **能保证什么、不能保证什么**:授权信封和硬规则给的是确定性保证(auto/trusted 下网络
 关着就出不去、授权目录外写不进去、agent 自身代码和 `.env` 改不了;manual 下这几条
@@ -422,4 +431,8 @@ git -C workspace config --local --get-regexp \
 - **宿主机命令没有操作系统级的沙箱。** 它靠授权信封、静态规则和 AI 审查缩小并拦住已知
   形态;脚本/二进制内部的代码、运行时拼出来的路径,静态层看不进去。`trusted` 模式就是
   「把机器交给它」,请当成一次显式决定。想隔离就在容器/VM 里做。
+- **后台宿主机命令只在正常退出时保证被停掉。** `/exit`、Ctrl+C 收尾、会话重置/切换都会
+  先杀进程树;但进程被强杀(任务管理器、崩溃)时 `atexit` 不跑,Windows 又没有 Job Object
+  把子进程连坐 —— 那种情况下后台命令可能残留,需要手工收。后台命令在**本轮结束之后**写
+  的文件也不在 `/snap` 快照范围内。
 - 桌面类工具直接作用于真实桌面,没有隔离;紧急中止方式是**把鼠标甩到屏幕任意一角**。

@@ -21,10 +21,30 @@ from .envelope import Envelope
 from .parse import CommandInfo
 from .rules import Finding
 
-REVIEW_TIMEOUT = float(os.environ.get("HOST_REVIEW_TIMEOUT", "8"))
-REVIEW_MAX_TOKENS = int(os.environ.get("HOST_REVIEW_MAX_TOKENS", "300"))
+def _int_env(name: str, default: int) -> int:
+    """配置写坏不能拖垮导入(这些常量在发现工具模块时就会求值)。"""
+    try:
+        return int(os.environ.get(name, str(default)))
+    except (TypeError, ValueError):
+        return default
+
+
+def _float_env(name: str, default: float) -> float:
+    try:
+        return float(os.environ.get(name, str(default)))
+    except (TypeError, ValueError):
+        return default
+
+
+REVIEW_TIMEOUT = _float_env("HOST_REVIEW_TIMEOUT", 8.0)
+# 300 对「思考型模型」太紧:它可能先花掉预算再吐 JSON,最后只剩半截或空内容。
+# 审查只在灰区命令上跑,多给几百 token 比一次误拒 + 一次重试便宜得多。
+REVIEW_MAX_TOKENS = _int_env("HOST_REVIEW_MAX_TOKENS", 800)
+# 输出坏掉时**在审查器内部**再试一次。坏输出是技术故障,不该让 agent 拿同一条命令
+# 去撞第二次,更不该因此把命令锁死。
+REVIEW_ATTEMPTS = max(1, _int_env("HOST_REVIEW_ATTEMPTS", 2))
 # 用户请求和命令原文进审查器的上限。够它判断,又不至于把一次审查做成一次全文阅读。
-USER_TURNS_MAX = int(os.environ.get("HOST_REVIEW_USER_CHARS", "3000"))
+USER_TURNS_MAX = _int_env("HOST_REVIEW_USER_CHARS", 3000)
 COMMAND_MAX = 6000
 SCRIPT_MAX = 8000
 _SCRIPT_SUFFIX = (".ps1", ".bat", ".cmd", ".py", ".js", ".sh", ".vbs", ".rb", ".pl", ".php")
@@ -166,9 +186,23 @@ def _render(template: str, values: dict[str, str]) -> str:
     return re.sub(r"\{(\w+)\}", lambda m: values.get(m.group(1), m.group(0)), template)
 
 
+def _facts(info: CommandInfo, cwd: Path, background: bool) -> str:
+    """静态规则之外的补充事实。后台是**额外风险**:它会在工具调用返回之后继续跑。"""
+    parts = [_script_facts(info, cwd)]
+    if background:
+        parts.append(
+            "### 运行方式\n后台常驻(由工具托管:可被主 agent 停止,本进程退出时一并终止)。\n"
+            "它会在本轮对话结束之后继续运行,可能持续写文件、监听端口或访问网络。\n"
+            "常驻本身不构成放行理由:只有用户请求确实需要它一直跑,才可以放行;"
+            "一次性的准备/检查/构建工作不应该用后台。")
+    else:
+        parts.append("### 运行方式\n前台等待(工具会等到它结束,超时会杀进程树)。")
+    return "\n\n".join(parts)
+
+
 def _build_user_text(command: str, purpose: str, cwd: Path, env: Envelope,
                      info: CommandInfo, findings: list[Finding],
-                     justify: str) -> str:
+                     justify: str, background: bool = False) -> str:
     justify_text = f"- 申诉理由:{_clip(justify, 500)}\n" if justify else ""
     return _render(prompts.load("host_review_input"), {
         "envelope": env.describe(),
@@ -180,55 +214,77 @@ def _build_user_text(command: str, purpose: str, cwd: Path, env: Envelope,
         "justify": justify_text,
         "command": _clip(command, COMMAND_MAX),
         "history": _history(),
-        "facts": _script_facts(info, cwd),
+        "facts": _facts(info, cwd, background),
     })
 
 
 def review(command: str, purpose: str, cwd: Path, env: Envelope,
            info: CommandInfo, findings: list[Finding],
-           justify: str = "") -> ReviewResult:
-    """跑一次审查。任何异常、超时、格式不对都按拒绝处理(fail-closed)。"""
+           justify: str = "", background: bool = False) -> ReviewResult:
+    """跑一次审查。任何异常、超时、格式不对都按拒绝处理(fail-closed)。
+
+    **技术故障和内容拒绝必须分开**:前者是「审查器这次没给出可用的结论」,换一次
+    请求就有机会恢复;后者是「这条命令不该放行」。混在一起会让 agent 拿同一条命令
+    重试,第二次再失败就成了「被拒两次,锁死」—— 实测就是这样把一个纯只读的验证
+    命令锁掉了(审查器返回格式无法解析,却按内容拒绝计数)。
+    """
     if not env.review:
         return ReviewResult("allow", "审查已关闭")
 
     from .. import ctx
     if not getattr(ctx.current(), "user_turns", None):
         # 没有任务范围就没有"越权"的定义。不花一次请求,直接拒绝。
-        return ReviewResult("deny", "没有可用的用户请求上下文,无法判断是否越权")
+        # 标成 available=False:这是审查器缺输入,不是命令内容有问题。
+        return ReviewResult("deny", "没有可用的用户请求上下文,无法判断是否越权",
+                            available=False)
 
     from ..core import MODEL
     model = env.review_model or MODEL
-    user_text = _build_user_text(command, purpose, cwd, env, info, findings, justify)
-    try:
-        resp = _call_model(
-            [
-                {"role": "system", "content": prompts.load("host_review")},
-                {"role": "user", "content": user_text},
-            ],
-            model,
-        )
-        text = (resp.choices[0].message.content or "").strip()
-    except Exception as exc:  # noqa: BLE001 - 审查失败不能放行
+    user_text = _build_user_text(command, purpose, cwd, env, info, findings, justify,
+                                 background=background)
+    base = [
+        {"role": "system", "content": prompts.load("host_review")},
+        {"role": "user", "content": user_text},
+    ]
+    last_error = "审查器没有给出可用结论"
+    for attempt in range(REVIEW_ATTEMPTS):
+        messages = base
+        if attempt:
+            # 第二次把格式要求再说一遍。思考型模型第一次有时会把预算花在推理上,
+            # 最后只留下半截 JSON 或空正文;重试一次比让 agent 重试便宜。
+            messages = base + [{
+                "role": "user",
+                "content": "上一次的输出无法解析。只输出一个 JSON 对象,"
+                           "不要解释、不要 Markdown、不要代码块。",
+            }]
+        try:
+            resp = _call_model(messages, model)
+            text = (resp.choices[0].message.content or "").strip()
+        except Exception as exc:  # noqa: BLE001 - 审查失败不能放行
+            last_error = f"审查器不可用({type(exc).__name__})"
+            continue
+        if not text:
+            last_error = "审查器返回了空内容"
+            continue
+        data = _parse_json(text)
+        if not data:
+            last_error = "审查器返回的格式无法解析"
+            continue
+        verdict = str(data.get("verdict", "")).strip().lower()
+        if verdict not in ("allow", "deny"):
+            last_error = "审查器没有给出明确的放行/拒绝"
+            continue
+        evidence = str(data.get("scope_evidence", "") or "").strip()[:300]
+        if verdict == "allow" and evidence.lower() in ("", "无", "none", "-", "n/a"):
+            # 放行必须能引用用户请求里的原话。引用不出来,说明它其实没找到任务依据 ——
+            # 那就不是"允许",是"没看明白"。这也是审查器的问题,不是命令内容的问题。
+            last_error = "审查器放行时没有引用用户请求作为依据"
+            continue
         return ReviewResult(
-            "deny",
-            f"审查器不可用({type(exc).__name__}),按拒绝处理",
-            available=False,
+            verdict=verdict,
+            reason=str(data.get("reason", "") or "").strip()[:300] or "(没给理由)",
+            evidence=evidence,
+            rule=str(data.get("rule", "") or "").strip()[:40],
         )
 
-    data = _parse_json(text)
-    if not data:
-        return ReviewResult("deny", "审查器返回的格式无法解析,按拒绝处理", available=False)
-    verdict = str(data.get("verdict", "")).strip().lower()
-    if verdict not in ("allow", "deny"):
-        return ReviewResult("deny", "审查器没有给出明确的放行/拒绝,按拒绝处理", available=False)
-    evidence = str(data.get("scope_evidence", "") or "").strip()[:300]
-    if verdict == "allow" and evidence.lower() in ("", "无", "none", "-", "n/a"):
-        # 放行必须能引用用户请求里的原话。引用不出来,说明它其实没找到任务依据 ——
-        # 那就不是"允许",是"没看明白"。
-        return ReviewResult("deny", "审查器放行时没有引用用户请求作为依据,按拒绝处理")
-    return ReviewResult(
-        verdict=verdict,
-        reason=str(data.get("reason", "") or "").strip()[:300] or "(没给理由)",
-        evidence=evidence,
-        rule=str(data.get("rule", "") or "").strip()[:40],
-    )
+    return ReviewResult("deny", f"{last_error},按拒绝处理", available=False)

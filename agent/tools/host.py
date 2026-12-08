@@ -10,14 +10,18 @@ from pathlib import Path
 
 from .. import ctx
 from ..core import ROOT, clip_text
-from ..hostguard import audit, paths, review as reviewer, shells
+from ..hostguard import audit, jobs, paths, review as reviewer, shells
 from ..hostguard.envelope import current as current_envelope
 from ..hostguard.parse import analyze, dialect_hint
 from ..hostguard.rules import ALLOW, BLOCK, DENY, REVIEW, evaluate, may_write, worst
 
 # 单条命令的长度上限。超过这个长度的命令本身就可疑(也说明模型在硬凑一次调用),
 # 而且会撑爆审查器和审计;直接在工具层拒绝。
-HOST_MAX_COMMAND = int(os.environ.get("HOST_SHELL_MAX_COMMAND", "20000"))
+try:
+    HOST_MAX_COMMAND = int(os.environ.get("HOST_SHELL_MAX_COMMAND", "20000"))
+except (TypeError, ValueError):
+    # 配置写坏不该让整个 agent 在导入工具时崩掉;退回默认值。
+    HOST_MAX_COMMAND = 20000
 # 空话式 purpose。中文两个字就能表达目的(「清理」),所以不按长度一刀切,
 # 只拦明显没信息量的和空白。
 _VAGUE_PURPOSE = {"执行命令", "运行命令", "执行", "运行", "跑一下", "命令", "测试"}
@@ -53,11 +57,13 @@ def _resolve_cwd(raw: str | None) -> Path:
     return p.resolve(strict=False)
 
 
-def _confirm_body(command: str, purpose: str, cwd: Path, findings, env, hint: str) -> str:
+def _confirm_body(command: str, purpose: str, cwd: Path, findings, env, hint: str,
+                  background: bool = False) -> str:
     numbered = "\n".join(f"  {i}| {line}" for i, line in enumerate(command.splitlines(), 1))
     rules = "\n".join(f"  - {f.rule} [{f.level}] {f.reason}" for f in findings) or "  (无)"
     parts = [
         f"授权范围:{env.describe()}",
+        f"运行方式:{'后台常驻(工具托管,本进程退出时终止)' if background else '前台等待'}",
         f"工作目录:{cwd}",
         f"AI 自述:{purpose}",
         "命令:",
@@ -70,7 +76,8 @@ def _confirm_body(command: str, purpose: str, cwd: Path, findings, env, hint: st
     return "\n".join(parts)
 
 
-def _ask_user(command: str, purpose: str, cwd: Path, findings, env, hint: str) -> bool:
+def _ask_user(command: str, purpose: str, cwd: Path, findings, env, hint: str,
+              background: bool = False) -> bool:
     """manual 模式的确认。没有确认钩子(非交互/测试)一律拒绝。"""
     confirm = getattr(ctx.current(), "confirm", None)
     if not callable(confirm):
@@ -78,7 +85,7 @@ def _ask_user(command: str, purpose: str, cwd: Path, findings, env, hint: str) -
     try:
         return bool(confirm(
             "宿主机命令需要确认",
-            _confirm_body(command, purpose, cwd, findings, env, hint),
+            _confirm_body(command, purpose, cwd, findings, env, hint, background),
         ))
     except Exception:  # noqa: BLE001 - 确认环节出错不能当成"同意"
         return False
@@ -147,6 +154,21 @@ def _format_result(code: int, out: str, err: str, elapsed: float,
     return "\n".join(lines)
 
 
+def _format_started(job: jobs.Job, env) -> str:
+    """后台命令启动后的回执。**不要说「已完成」** —— 它才刚开始跑。"""
+    life = (f"最长运行 {job.timeout:.0f}s" if job.timeout
+            else "不限时(直到主动停止或本进程退出)")
+    return "\n".join([
+        f"[后台命令 {job.id}] 已启动,{life}。",
+        f"工作目录:{job.cwd}",
+        f"授权:{env.mode}",
+        "它跑完会自动通知你;**不要反复 wait 或重复启动同一条命令**,先做别的事。",
+        f"看输出:host_job(action=\"log\", job_id=\"{job.id}\")",
+        f"停止:host_job(action=\"kill\", job_id=\"{job.id}\")",
+        "注意:后台命令在本轮结束之后写的文件不在 /snap 快照范围内。",
+    ])
+
+
 def _record(command: str, purpose: str, cwd: Path, spec: shells.ShellSpec,
             env, findings, verdict: str, reason: str = "",
             evidence: str = "", decision: str = "", extra: dict | None = None) -> None:
@@ -207,6 +229,10 @@ def _note_denial(command: str) -> int:
         "\n\n会被直接拒绝的:通配符/变量删除(`rm -rf *`)、`git clean -fdx`、写入授权目录"
         "之外、写系统目录或 agent 自身目录、读取凭据、持久化、提权、下载执行、内联代码"
         "(`python -c`)、编码/动态执行。每条命令在全新进程里跑,`cd` 不会保留。"
+        "\n\n**后台常驻**(开发服务器、监听进程、要跑很久的任务)用 `background=true`,"
+        "工具会托管它的生命周期:你能用 `host_job` 看输出/停止,跑完会通知你;本进程"
+        "退出时会被一并终止。**不要自己写 `Start-Process`/`nohup`/`&` 脱离进程** —— "
+        "那样工具就管不到它了,会被拒绝。后台命令在本轮之后写的文件不在 `/snap` 快照里。"
     ),
     parameters={
         "type": "object",
@@ -228,18 +254,29 @@ def _note_denial(command: str) -> int:
             },
             "timeout": {
                 "type": "number",
-                "description": "超时秒数,默认 120,上限由信封决定。",
+                "description": (
+                    "前台:超时秒数,默认 120,上限由信封决定。"
+                    "后台:最长存活秒数;省略或不传 = 不限,直到主动停止或本进程退出。"
+                ),
             },
             "justify": {
                 "type": "string",
                 "description": "被拒绝后补充说明,只能再试一次;不要用它绕过明确的规则拒绝。",
+            },
+            "background": {
+                "type": "boolean",
+                "description": (
+                    "true = 后台常驻。用于开发服务器、监听进程、长任务;启动后立刻返回 id,"
+                    "跑完会通知,可用 host_job 看输出/停止。不要用它跑普通短命令。"
+                ),
             },
         },
         "required": ["command", "purpose"],
     },
 )
 def host_shell(command: str, purpose: str, cwd: str | None = None,
-               timeout: float | None = None, justify: str | None = None) -> str:
+               timeout: float | None = None, justify: str | None = None,
+               background: bool = False) -> str:
     env = current_envelope()
     if env.mode == "off":
         return ("错误:宿主机命令当前关闭。需要时让用户用 `/hostshell manual|auto|trusted`"
@@ -294,20 +331,46 @@ def host_shell(command: str, purpose: str, cwd: str | None = None,
             env=env, extra=hint,
         )
 
-    try:
-        limit = env.timeout if timeout is None else max(
-            1.0, min(float(timeout), env.max_timeout))
-    except (TypeError, ValueError):
-        return _deny("HS-ARG-001", f"timeout 不是数字:{timeout!r}", env=env)
+    if background:
+        # 后台命令的「时限」和前台不是一个意思:前台是"等多久",后台是"最多活多久"。
+        # 不传就是不限 —— 常驻服务不该被一个默认值砍掉;传了才收进上限里。
+        try:
+            limit = (None if timeout is None or float(timeout) <= 0
+                     else max(1.0, min(float(timeout), jobs.MAX_TIMEOUT)))
+        except (TypeError, ValueError):
+            return _deny("HS-ARG-001", f"timeout 不是数字:{timeout!r}", env=env)
+    else:
+        try:
+            limit = env.timeout if timeout is None else max(
+                1.0, min(float(timeout), env.max_timeout))
+        except (TypeError, ValueError):
+            return _deny("HS-ARG-001", f"timeout 不是数字:{timeout!r}", env=env)
+
+    if background:
+        # 后台执行的意义就是**由工具托管生命周期**。Start-Process / nohup / `&` 会把
+        # 进程从这棵树上摘走 —— 工具管不到退出码、输出、子进程,也就不该放行。
+        detached = next((f for f in findings if f.rule == "HS-EXEC-002"), None)
+        if detached is not None:
+            _record(command, purpose, cwd_path, spec, env, findings, "deny",
+                    "后台命令不能自行脱离进程", decision="bg-detached")
+            _note_denial(command)
+            return _deny(
+                "HS-BG-001",
+                "这条命令会自己把进程放到工具生命周期之外,后台模式就管不住它了",
+                "去掉 Start-Process/nohup/& 这类写法,直接写要长期运行的那条前台命令,"
+                "再传 background=true。", env=env, extra=hint)
 
     if env.mode == "manual":
-        if level != ALLOW:
+        # 后台命令即使是只读白名单也确认一次:它会在你离开后继续跑,值不值得留个
+        # 长期进程,该由人点头。
+        if level != ALLOW or background:
             stop = threading.Event()
             me = ctx.current()
             old_cancel, me.cancel = me.cancel, stop.set
             me.host_confirm_stop = stop
             try:
-                allowed = _ask_user(command, purpose, cwd_path, findings, env, hint)
+                allowed = _ask_user(command, purpose, cwd_path, findings, env, hint,
+                                    background=background)
             finally:
                 me.cancel = old_cancel
                 me.host_confirm_stop = None
@@ -350,8 +413,21 @@ def host_shell(command: str, purpose: str, cwd: str | None = None,
             except Exception:  # noqa: BLE001
                 pass
             result = reviewer.review(command, purpose, cwd_path, env, info, findings,
-                                     justify=(justify or ""))
+                                     justify=(justify or ""), background=background)
             if result.verdict != "allow":
+                if not result.available:
+                    # **技术故障不是内容拒绝。** 不计数、不锁、不诱导 agent 拿同一条
+                    # 命令重试 —— 那只会再撞一次同样的故障,然后被误判成「被拒两次」。
+                    # 实测就是这么把一条纯只读的验证命令锁死的。
+                    _record(command, purpose, cwd_path, spec, env, findings, "deny",
+                            result.reason, result.evidence,
+                            decision="review-unavailable")
+                    return _deny("HS-REVIEW-002",
+                                 f"审查器这次没有给出可用结论:{result.reason}",
+                                 "这是审查器的技术故障,**不是命令内容被拒绝**。"
+                                 "不要重复提交同一条命令:把情况如实告诉用户,"
+                                 "让用户切到 /hostshell manual 由人确认,或稍后再试。",
+                                 env=env)
                 count = _note_denial(command)
                 _record(command, purpose, cwd_path, spec, env, findings, "deny",
                         result.reason, result.evidence, decision="review-deny")
@@ -378,7 +454,8 @@ def host_shell(command: str, purpose: str, cwd: str | None = None,
             )
         decision = "trusted"
 
-    if may_write(info):
+    writes = may_write(info)
+    if writes:
         # 工作区内的改动仍要进 /snap。**在执行之前**拍轮前基线,否则这一笔会和
         # 仓库现状混进同一张快照,回滚时分不清哪些是 AI 改的。
         try:
@@ -388,6 +465,18 @@ def host_shell(command: str, purpose: str, cwd: str | None = None,
         except Exception:  # noqa: BLE001 - 快照坏了不能带倒命令
             pass
 
+    if background:
+        try:
+            job = jobs.start(spec, command, cwd_path, purpose, env.mode, limit)
+        except RuntimeError as exc:
+            _record(command, purpose, cwd_path, spec, env, findings, "deny", str(exc),
+                    decision="bg-start-failed")
+            return _deny("HS-BG-002", str(exc), env=env)
+        _record(command, purpose, cwd_path, spec, env, findings, "run",
+                decision=decision,
+                extra={"job_id": job.id, "background": True, "timeout": limit})
+        return _format_started(job, env)
+
     code, out, err, elapsed, timed_out = _execute(spec, command, cwd_path, limit)
     result = _format_result(code, out, err, elapsed, timed_out, env, spec)
     if hint:
@@ -395,3 +484,95 @@ def host_shell(command: str, purpose: str, cwd: str | None = None,
     _record(command, purpose, cwd_path, spec, env, findings, "run", decision=decision,
             extra={"exit": code, "elapsed": round(elapsed, 2), "timed_out": timed_out})
     return result
+
+
+@tool(
+    agents=("main",),
+    long_running=True,
+    touches=(),
+    description=(
+        "管理 `host_shell(background=true)` 启动的后台宿主机命令。**不要拿它当轮询工具**:"
+        "命令结束会自动通知你,启动后先去做别的事。"
+        "\n\naction:\n"
+        "- `list`:列出本会话的后台命令(id、状态、命令)。不知道 id 时先看这个。\n"
+        "- `log`:看某个命令最近的输出;运行中的也能看。\n"
+        "- `kill`:停止某个命令的整个进程树。\n"
+        "- `wait`:最多等一段时间(默认 60 秒,上限 300),只在你**马上**要用它的结果时用;"
+        "等不到就回去做别的,别反复等。\n"
+        "\n后台命令只属于**当前会话**;会话重置/切换、`/hostshell off`、程序退出时会被停掉。"
+    ),
+    parameters={
+        "type": "object",
+        "properties": {
+            "action": {
+                "type": "string",
+                "enum": ["list", "log", "kill", "wait"],
+                "description": "要看列表 / 看输出 / 停止 / 等它结束。",
+            },
+            "job_id": {
+                "type": "string",
+                "description": "后台命令 id(如 bg1)。除 list 外都必填。",
+            },
+            "lines": {
+                "type": "integer",
+                "description": "log 返回最近多少行,默认 80,上限 500。",
+            },
+            "timeout": {
+                "type": "number",
+                "description": "wait 最多等几秒,默认 60,上限 300。",
+            },
+        },
+        "required": ["action"],
+    },
+)
+def host_job(action: str, job_id: str = "", lines: int = 80,
+             timeout: float = 60.0) -> str:
+    act = (action or "").strip().lower()
+    if act == "list":
+        items = jobs.list_current()
+        if not items:
+            return ("本会话没有后台命令。启动方式:host_shell(..., background=true);"
+                    "普通短命令不要用后台。")
+        body = "\n".join(jobs.describe(j) for j in items)
+        return ("本会话的后台命令(旧 → 新):\n" + body
+                + "\n\n看输出用 host_job(action=\"log\", job_id=\"...\");"
+                  "停止用 action=\"kill\"。")
+    if act not in ("log", "kill", "wait"):
+        return ("错误:action 只能是 list / log / kill / wait。"
+                "不知道 id 时先用 host_job(action=\"list\")。")
+    if not (job_id or "").strip():
+        return "错误:这个操作需要 job_id(先用 host_job(action=\"list\") 看)。"
+    job = jobs.get(job_id.strip())
+    if job is None:
+        return (f"错误:当前会话没有 {job_id} 这个后台命令。"
+                f"用 host_job(action=\"list\") 看现有任务 —— 别的会话的任务不归这边管。")
+    if act == "log":
+        try:
+            rows = int(lines)
+        except (TypeError, ValueError):
+            rows = 80
+        return jobs.log_text(job, lines=rows)
+    if act == "kill":
+        return jobs.kill(job)
+
+    # wait:把它放进可中断的等待里。Ctrl+C 时只停止等待,不替用户停掉那条命令。
+    try:
+        secs = float(timeout)
+    except (TypeError, ValueError):
+        secs = 60.0
+    secs = max(1.0, min(secs, jobs.WAIT_MAX))
+    stop = threading.Event()
+    me = ctx.current()
+    old_cancel = me.cancel
+    me.cancel = stop.set
+    try:
+        still_running = jobs.wait_until(job, secs, stop)
+    finally:
+        me.cancel = old_cancel
+    if still_running:
+        return (f"{job.id} 仍在运行(已等 {secs:.0f}s)。**不要反复 wait** —— "
+                f"它结束会自动通知你,先去处理别的事;要立刻停它就 "
+                f"host_job(action=\"kill\", job_id=\"{job.id}\")。")
+    # 结果已经亲手交给它了,别再让下一步的自动通报重复一遍(和子 agent 的 wait 一致)。
+    jobs.mark_notified([job])
+    return jobs.notice_text(job)

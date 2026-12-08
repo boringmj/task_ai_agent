@@ -90,6 +90,38 @@ def test_unknown_subcommand_shows_usage():
     assert "不认识" in out
 
 
+def test_jobs_empty(monkeypatch):
+    from agent.hostguard import jobs
+    monkeypatch.setattr(jobs, "list_current", lambda *a, **k: [])
+    out, _, _ = _run("/hostshell jobs")
+    assert "没有后台命令" in out
+
+
+def test_kill_unknown_job(monkeypatch):
+    from agent.hostguard import jobs
+    monkeypatch.setattr(jobs, "kill_id", lambda jid: f"没有 {jid} 这个后台命令")
+    out, _, _ = _run("/hostshell kill bg9")
+    assert "没有 bg9" in out
+
+
+def test_off_stops_background_jobs(monkeypatch):
+    from agent.hostguard import jobs
+    monkeypatch.setattr(jobs, "clear_all", lambda: 2)
+    out, _, c = _run("/hostshell off")
+    assert "已关闭" in out
+    assert "已停止 2 个后台命令" in out
+    assert c.host_envelope.mode == "off"
+
+
+def test_session_envelope_is_remembered():
+    """切走再切回来,用户给过的 auto 不该悄悄退回 off。"""
+    import uuid
+    sid = f"s-{uuid.uuid4().hex}"
+    he.remember_for_session(sid, Envelope(mode="auto"))
+    assert he.for_session(sid).mode == "auto"
+    assert he.for_session(f"{sid}-other", Envelope(mode="manual")).mode == "manual"
+
+
 def test_command_is_visible_to_model():
     text = commands.system_message()
     assert "/hostshell" in text

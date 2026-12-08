@@ -79,16 +79,31 @@ _PACKAGE = {
     "pip", "pip3", "npm", "yarn", "pnpm", "winget", "choco", "scoop",
     "msiexec", "apt", "apt-get", "apk", "gem", "composer", "conda",
 }
-# 解释器:带 -c/-e 就是任意代码
-_INTERPRETERS = {
-    "python", "python3", "py", "node", "nodejs", "perl", "ruby", "php",
-}
+# 解释器:带 -c/-e 就是任意代码。**名字必须按版本后缀归一**,否则 `python3.12 -c`
+# 这种最常见的写法会从硬拒掉成灰区 —— trusted 模式就把它跑了。
+_INTERPRETER_RE = re.compile(
+    r"^(pythonw?|py|node|nodejs|perl|ruby|php|pypy|lua|luajit|deno|bun)"
+    r"(\d+(\.\d+)*)?$", re.I)
 _SHELLS = {"powershell", "pwsh", "cmd", "bash", "sh", "zsh", "dash", "ksh"}
+
+
+def _is_interpreter(exe: str) -> bool:
+    return bool(_INTERPRETER_RE.match(exe or ""))
+
+
+def _inline_code(seg: Segment) -> bool:
+    """这条解释器命令是不是在**直接执行内联代码**。"""
+    args = [w.lower() for w in seg.args]
+    if any(a in ("-c", "-e", "-E", "-r", "-p", "--eval", "--print", "-") for a in args):
+        return True
+    # deno 用子命令而不是标志位:`deno eval "..."`。
+    return seg.exe.startswith("deno") and args[:1] == ["eval"]
 
 # 只读白名单:语义固定、不会写文件、不会执行子进程。`git` 不在里面 ——
 # 钩子、filter、fsmonitor 都能让一次只读的 git 调用执行任意代码。
 _SAFE = {
     "dir", "ls", "pwd", "whoami", "hostname", "date", "time", "echo",
+    "true", "false", ":",
     "type", "cat", "get-content", "gc", "head", "tail", "wc", "where", "which", "tasklist",
     "ipconfig", "systeminfo", "ver", "uname", "id", "ps", "uptime",
     "df", "du", "findstr", "grep", "rg", "select-string",
@@ -157,8 +172,73 @@ def _arg_values(seg: Segment) -> list[str]:
     for word in seg.args:
         if word.startswith("-") or re.match(r"^/[A-Za-z]?$", word) or word.isdigit():
             continue
+        # 重定向词不是「要读/写的路径参数」,目标由 _redirects_in 单独处理。
+        if _REDIRECT.match(word) or word in (">", ">>", "1>", "2>", "*>", "2>&1", "1>&2"):
+            continue
         out.append(word)
     return out
+
+
+def _positionals(seg: Segment, value_flags: set[str] | None = None) -> list[str]:
+    """取真正的**位置参数**,并跳过已知开关的值。
+
+    不能直接用 `args[:1]` / `values[-1]`:开关经常出现在路径前面
+    (`New-Item -ItemType Directory build`、`tee -a out.log`),那样取到的是
+    `-ItemType` 或 `-a`,真正的目标反而没检查。`git clone -b main URL` 的 `main`
+    也不是路径。
+    """
+    value_flags = value_flags or set()
+    out: list[str] = []
+    skip_next = False
+    literal = False
+    for word in seg.args:
+        low = word.lower()
+        if skip_next:
+            skip_next = False
+            continue
+        if not literal and word == "--":
+            literal = True
+            continue
+        if literal:
+            out.append(word)
+            continue
+        if low in value_flags:
+            skip_next = True
+            continue
+        if any(low.startswith(f + "=") for f in value_flags):
+            continue
+        if word.startswith("-") or re.match(r"^/[A-Za-z]?$", word) or word.isdigit():
+            continue
+        out.append(word)
+    return out
+
+
+def _target_dirs(seg: Segment) -> list[str]:
+    """`cp/mv/install -t DIR` / `--target-directory=DIR` 指定的目标目录。"""
+    out: list[str] = []
+    args = seg.args
+    for i, word in enumerate(args):
+        low = word.lower()
+        if low in ("-t", "--target-directory") and i + 1 < len(args):
+            out.append(args[i + 1])
+        elif low.startswith("--target-directory="):
+            value = word.split("=", 1)[1]
+            if value:
+                out.append(value)
+        elif low.startswith("-t") and len(word) > 2:
+            out.append(word[2:])
+    return out
+
+
+# 写到这些地方等于丢弃,不是文件系统写入 —— 不该被当成越界写。
+_NULL_SINKS = {
+    "$null", "nul", "nul:", "/dev/null", "/dev/stdout", "/dev/stderr",
+    "/dev/fd/1", "/dev/fd/2",
+}
+
+
+def _is_null_sink(token: str) -> bool:
+    return token.strip().strip('"\'').lower() in _NULL_SINKS
 
 
 def _after_param(seg: Segment, names: set[str]) -> list[str]:
@@ -241,9 +321,14 @@ def _write_targets(seg: Segment) -> list[str]:
     out = list(_redirects_in(seg))
 
     if exe in ("cp", "copy", "copy-item", "mv", "move", "move-item", "rename-item"):
-        # PowerShell 的 `-Destination` 可能出现在 `-Path` 前面,不能只看最后一个词。
-        dest = _after_param(seg, {"-destination", "-target"})
-        out += dest or (values[-1:] if len(values) >= 2 else [])
+        # `-t DIR` 是 GNU 的「目标目录」写法,目标根本不在最后;PowerShell 的
+        # `-Destination` 也可能出现在 `-Path` 前面。
+        target_dirs = _target_dirs(seg)
+        if target_dirs:
+            out += target_dirs
+        else:
+            dest = _after_param(seg, {"-destination", "-target"})
+            out += dest or (values[-1:] if len(values) >= 2 else [])
     elif exe in ("robocopy", "xcopy"):
         # 不能写死 args[1]:前面常有 `/MIR` `/E` 这类开关,args[1] 可能是源。
         windows_values = [
@@ -252,17 +337,25 @@ def _write_targets(seg: Segment) -> list[str]:
         if len(windows_values) >= 2:
             out.append(windows_values[1])
     elif exe == "install":
-        # `install [-m 755] 源 目标`;目标永远是最后一个非开关参数。
-        if len(values) >= 2:
+        # `install [-m 755] 源 目标`;`-t DIR` 时全部都是源,目标是那个目录。
+        target_dirs = _target_dirs(seg)
+        if target_dirs:
+            out += target_dirs
+        elif len(values) >= 2:
             out.append(values[-1])
     elif exe in ("out-file", "set-content", "add-content", "export-csv"):
-        out += _after_param(seg, {"-path", "-filepath", "-literalpath"}) or args[:1]
+        # 开关常在前(`Out-File -Append log.txt`);只取 args[:1] 会拿 `-Append`
+        # 当路径,真正的目标完全没检查。
+        out += (_after_param(seg, {"-path", "-filepath", "-literalpath"})
+                or _positionals(seg))
     elif exe in ("tee", "new-item", "mkdir", "md", "touch"):
-        out += _after_param(seg, {"-path", "-filepath", "-literalpath"}) or args[:1]
+        out += (_after_param(seg, {"-path", "-filepath", "-literalpath"})
+                or _positionals(seg))
     elif exe in ("set-itemproperty", "new-itemproperty", "remove-itemproperty",
                  "rename-itemproperty", "set-item", "copy-itemproperty",
                  "move-itemproperty", "clear-item"):
-        out += _after_param(seg, {"-path", "-literalpath"}) or args[:1]
+        out += (_after_param(seg, {"-path", "-literalpath"})
+                or _positionals(seg))
     elif exe == "tar":
         if _tar_creates(seg):
             archive = _tar_archive(seg)
@@ -283,9 +376,21 @@ def _write_targets(seg: Segment) -> list[str]:
         out += _after_param(seg, {"-o", "--output", "-outfile"})
     elif exe == "git":
         sub = (args[0].lower() if args else "")
-        # values 不含 `clone` 子命令本身:`git clone URL dst` 是 [URL, dst]。
-        if sub == "clone" and len(values) >= 2:
-            out.append(values[-1])
+        # `git clone URL` 的目标是 cwd(授权检查已覆盖),**URL 不是写目标**;
+        # `-b main` 的 `main` 也不是。只有第二个非 URL 位置参数才是目标目录。
+        if sub == "clone":
+            clone_values = _positionals(seg, {
+                "-b", "--branch", "-o", "--origin", "-u", "--upload-pack",
+                "--depth", "--reference", "--separate-git-dir", "--template",
+                "--jobs", "-j", "--filter", "--shallow-since",
+                "--shallow-exclude", "--config", "-c", "--server-option",
+            })
+            clone_values = [
+                v for v in clone_values
+                if not v.lower().startswith(("http://", "https://", "ssh://", "git@"))
+            ]
+            if len(clone_values) >= 2:
+                out.append(clone_values[1])
     elif exe in ("pip", "pip3") and (args[:1] == ["install"] or "install" in args):
         out += _after_param(seg, {"--target", "-t"})
     elif exe in ("npm", "yarn", "pnpm") and any(w in args for w in ("--prefix", "--dir")):
@@ -301,18 +406,22 @@ def _source_targets(seg: Segment) -> list[str]:
     """
     exe = seg.exe
     values = [v for v in _arg_values(seg) if v and not v.startswith("-")]
-    if len(values) < 2:
-        return []
     if exe in ("cp", "copy", "copy-item", "mv", "move", "move-item", "rename-item"):
+        target_dirs = _target_dirs(seg)
+        if target_dirs:
+            return [v for v in values if v not in target_dirs]
         dest = _after_param(seg, {"-destination", "-target"})
         return [v for v in values if v not in dest] if dest else values[:-1]
+    if len(values) < 2:
+        return []
     if exe in ("robocopy", "xcopy"):
         windows_values = [
             w for w in seg.args if not w.startswith(("/", "-")) and not w.isdigit()
         ]
         return windows_values[:1]
     if exe == "install":
-        return values[:-1]
+        target_dirs = _target_dirs(seg)
+        return [v for v in values if v not in target_dirs] if target_dirs else values[:-1]
     if exe == "tar" and _tar_creates(seg):
         archive = _tar_archive(seg)
         return [v for v in values if v != archive]
@@ -327,6 +436,8 @@ def _check_paths(findings: list[Finding], targets: list[str], cwd: Path,
                  env: Envelope, *, write: bool) -> None:
     """逐个目标判:不认识的写法、系统/自身位置、越界、敏感。"""
     for token in targets:
+        if _is_null_sink(token):
+            continue                 # `> /dev/null`、`2>$null` 是丢弃,不是写文件
         provider = paths.provider(token)
         if provider:
             if write:
@@ -627,7 +738,7 @@ def _runs_script(info: CommandInfo) -> bool:
         if first in ("&", ".") and len(words) > 1 \
                 and words[1].lower().endswith(_SCRIPT_SUFFIX):
             return True
-        if seg.exe in _INTERPRETERS or seg.exe in _SHELLS:
+        if _is_interpreter(seg.exe) or seg.exe in _SHELLS:
             if any(w.lower().endswith(_SCRIPT_SUFFIX) for w in seg.args):
                 return True
     return False
@@ -647,10 +758,10 @@ def _check_exec(findings: list[Finding], info: CommandInfo) -> None:
                  f"{exe} 会把命令交给另一套解释器执行,静态规则看不到里面",
                  "直接用当前 shell 的等价写法。")
             return
-        if exe in _INTERPRETERS:
+        if _is_interpreter(exe):
             # `python -` 是"从 stdin 读代码",和我们给 stdin 的 DEVNULL 一起会直接失败;
             # 但它是内联代码的写法,按同一档处理。
-            if any(a in ("-c", "-e", "-r", "--eval", "--print", "-") for a in args):
+            if _inline_code(seg):
                 _add(findings, "HS-EXEC-001", BLOCK,
                      "内联代码(python -c / node -e / perl -e 等)等于任意代码执行,"
                      "静态规则看不进去",
@@ -678,7 +789,6 @@ def _check_exec(findings: list[Finding], info: CommandInfo) -> None:
 
 
 def _check_obfuscation(findings: list[Finding], info: CommandInfo) -> None:
-    text = info.lower
     patterns = (
         ("-encodedcommand", "编码命令"),
         ("frombase64string", "Base64 解码"),
@@ -691,19 +801,27 @@ def _check_obfuscation(findings: list[Finding], info: CommandInfo) -> None:
         ("[system.io.file]::", "直接调用 .NET 文件 API"),
         ("[text.encoding]::", "直接调用 .NET 编码 API"),
     )
-    for token, why in patterns:
-        if token in text:
+    # **按段查,不要拿整条命令原文做子串匹配**。否则 `grep "iex" scripts/`、
+    # `Get-Content add-type.md` 这类纯读取/搜索会被当成动态执行硬拒。
+    # 真正执行这些写法的段(exe 不是只读/白名单命令)照样会被抓住。
+    for seg in info.segments:
+        if not seg.exe or seg.exe in _SAFE or seg.exe in _READ:
+            continue
+        text = seg.raw.lower()
+        for token, why in patterns:
+            if token in text:
+                _add(findings, "HS-OBF-001", BLOCK,
+                     f"检测到{why}(`{token.strip()}`):这类写法会绕过静态规则",
+                     "改成明文、可读的命令。")
+                return
+        if re.search(r"\biex\b", text):
             _add(findings, "HS-OBF-001", BLOCK,
-                 f"检测到{why}(`{token.strip()}`):这类写法会绕过静态规则",
-                 "改成明文、可读的命令。")
+                 "动态执行字符串(`iex`)", "写成明文命令。")
             return
-    if re.search(r"\biex\b", text):
-        _add(findings, "HS-OBF-001", BLOCK,
-             "动态执行字符串(`iex`)", "写成明文命令。")
-        return
-    if re.search(r"&\s*\$|&\s*\(", text) or re.search(r"\.\s*\$\(", text):
-        _add(findings, "HS-OBF-001", BLOCK,
-             "动态拼接并执行命令", "写成明文命令。")
+        if re.search(r"&\s*\$|&\s*\(", text) or re.search(r"\.\s*\$\(", text):
+            _add(findings, "HS-OBF-001", BLOCK,
+                 "动态拼接并执行命令", "写成明文命令。")
+            return
 
 
 def may_write(info: CommandInfo) -> bool:
@@ -719,7 +837,7 @@ def may_write(info: CommandInfo) -> bool:
         if seg.exe in _WRITE or seg.exe in _DELETE or _redirects_in(seg):
             return True
         # 解释器/嵌套 shell 能写什么,静态层看不进去;宁可多拍一张快照。
-        if seg.exe in _INTERPRETERS or seg.exe in _SHELLS:
+        if _is_interpreter(seg.exe) or seg.exe in _SHELLS:
             return True
         if seg.exe == "git":
             sub = seg.args[0].lower() if seg.args else ""
@@ -732,16 +850,32 @@ def may_write(info: CommandInfo) -> bool:
         if seg.exe in _PACKAGE and any(
                 w in ("install", "add", "update", "upgrade") for w in seg.args):
             return True
+        # 包管理器的 run/build/test 会执行项目脚本并写产物;构建器和原地编辑器
+        # 同样会改工作区。它们不在 _WRITE 里(不是直接的文件命令),漏掉就少一张
+        # 轮前基线 —— 回滚时分不清哪些是 AI 改的。
+        if seg.exe in ("npm", "yarn", "pnpm") and any(
+                w in ("run", "build", "test", "start") for w in seg.args):
+            return True
+        if seg.exe in ("make", "cmake", "ninja", "cargo", "go", "dotnet",
+                       "mvn", "gradle", "sed", "patch", "rsync", "ln"):
+            return True
     return False
 
 
 def _all_safe(info: CommandInfo) -> bool:
-    if info.redirects:
+    # `> /dev/null` / `2>$null` 是丢弃输出,不是写文件;只有真的写文件才破白名单。
+    if info.redirects and not all(_is_null_sink(r) for r in info.redirects):
         return False
     for seg in info.segments:
+        if not seg.exe:
+            continue                 # 纯分组/闭合段(`}`, `fi`)没有命令,不参与判定
         if seg.exe not in _SAFE:
             return False
-        if any(("$" in w or "%" in w) for w in seg.args if not w.startswith("-")):
+        if any(("$" in w or "%" in w)
+               for w in seg.args
+               if not w.startswith("-")
+               and not _REDIRECT.match(w)
+               and w not in (">", ">>", "1>", "2>", "*>", "2>&1", "1>&2")):
             return False
     return True
 
