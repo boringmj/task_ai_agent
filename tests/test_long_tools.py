@@ -58,6 +58,32 @@ def test_interrupt_calls_the_cancel_hook_and_reraises(monkeypatch):
     assert calls == ["cancel"]
 
 
+def test_a_cancel_event_interrupts_a_long_tool(monkeypatch):
+    """L2:UI 线程不能 interrupt_main,只能置 Event —— 轮询循环要认它。"""
+    started = threading.Event()
+    calls = []
+
+    def slow_dispatch(name, arguments):
+        started.set()
+        time.sleep(10)
+        return "late"
+
+    monkeypatch.setattr(reg, "dispatch", slow_dispatch)
+    me = ctx.AgentCtx(role="main")
+    me.cancel = lambda: calls.append("cancel")
+    me.cancel_event = threading.Event()
+
+    def fire():
+        started.wait(2)
+        me.cancel_event.set()
+
+    threading.Thread(target=fire, daemon=True).start()
+    with ctx.use(me):
+        with pytest.raises(KeyboardInterrupt):
+            reg.dispatch_interruptibly("x", "{}")
+    assert calls == ["cancel"]
+
+
 def test_repair_dangling_uses_the_specific_cancel_note():
     from agent import session
     msgs = [{

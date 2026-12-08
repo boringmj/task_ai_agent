@@ -14,12 +14,15 @@ live 区**上面**,不会把进度行冲烂。这也是不自己写光标控制�
 from __future__ import annotations
 
 import os
+import threading
 import time
 from contextlib import contextmanager
 
 from rich.live import Live
 from rich.markdown import Markdown
 from rich.text import Text
+
+from . import ctx
 
 
 def _env_bool(name: str, default: bool = True) -> bool:
@@ -52,6 +55,73 @@ _STREAM_INTERVAL = 0.08
 # 的优先级高于一行进度。它们照旧逐行输出。
 _NO_LIVE = {"host_shell"}
 
+# ---- L2:固定输入行模式下的状态 ----
+# 这时屏幕最后几行归 prompt_toolkit 管,不能再用 Live 抢光标。工具/正文的进度改由
+# 输入行右侧的状态读这几个值(见 prompt_toolkit 的 rprompt)。全部加锁:
+# 工作线程写、UI 线程读。
+TUI_ACTIVE = False
+_status_lock = threading.RLock()
+_tool_status: tuple[str, float, str] | None = None   # (名字, 开始时间, 截短参数)
+_stream_status = ""                                   # 「AI 输出中… N 字」
+
+
+def set_tui(active: bool) -> None:
+    """由 tui.py 在进入/退出固定输入行时置。置上后不再用 rich Live。"""
+    global TUI_ACTIVE, _tool_status, _stream_status
+    with _status_lock:
+        TUI_ACTIVE = bool(active)
+        _tool_status = None
+        _stream_status = ""
+
+
+def set_tool_status(name: str, args: str) -> None:
+    global _tool_status
+    with _status_lock:
+        _tool_status = (name, time.monotonic(), args)
+
+
+def clear_tool_status() -> None:
+    global _tool_status
+    with _status_lock:
+        _tool_status = None
+
+
+def set_stream_status(chars: int) -> None:
+    global _stream_status
+    with _status_lock:
+        _stream_status = f"AI 输出中… {chars} 字"
+
+
+def clear_stream_status() -> None:
+    global _stream_status
+    with _status_lock:
+        _stream_status = ""
+
+
+def _main_tui() -> bool:
+    """只有**主 agent**的进度才进主终端的工具栏。
+
+    子 agent 是另一条执行流:它的工具和正文如果也写这个全局状态,主 agent 的状态栏
+    就会被别人的活刷来刷去,而且它的输出本来就该进自己的缓冲区(接管时才看得到)。
+    """
+    try:
+        return TUI_ACTIVE and not ctx.current().is_sub
+    except Exception:  # noqa: BLE001 - 判不出来就当不是主 agent
+        return False
+
+
+def status_text() -> str:
+    """输入行右侧那格状态。工具优先于正文流;都没有返回空串。
+
+    这里**不带参数**:右侧空间有限,长参数会被挤掉;完整参数在工具结束那行和 /ops
+    的账里。状态只需要回答"现在在干什么、跑了多久、能不能停"。
+    """
+    with _status_lock:
+        if _tool_status is not None:
+            name, started, _args = _tool_status
+            return f"• {name}  {time.monotonic() - started:.1f}s  Ctrl+C 停止"
+        return _stream_status
+
 
 def clip(text: str, limit: int) -> tuple[str, int]:
     """把一段文本压成单行并截断,返回 (要显示的文本, 被藏起来的字数)。
@@ -77,7 +147,7 @@ def live_ok(console) -> bool:
     子 agent 的输出口是一块内存缓冲区(`tasks._buffer_console`),`is_terminal` 为假,
     所以它们照旧逐行写缓冲 —— 既不会被 Live 的光标控制污染,也不会跟主终端抢屏幕。
     """
-    if not LIVE_OUTPUT:
+    if not LIVE_OUTPUT or TUI_ACTIVE:
         return False
     if not getattr(console, "is_terminal", False):
         return False
@@ -190,6 +260,32 @@ def tool_progress(console, name: str, args: str):
     state = _ToolState(name, args, width=getattr(console, "width", 80) or 80)
     prog = _Progress()
 
+    # L2:最后一行归 prompt_toolkit,状态显示在它下面的工具栏;这里只更新状态、
+    # 结束时报一行结果。**不用 Live**,否则两套光标控制会打架。
+    # 只对主 agent 生效:子 agent 的输出口是缓冲区,不该去刷主终端的状态栏。
+    if _main_tui():
+        set_tool_status(name, state.args)
+        try:
+            yield prog
+        except BaseException:
+            state.done = True
+            state.note = "中断"
+            clear_tool_status()
+            try:
+                console.print(state.render(), no_wrap=True, overflow="ellipsis")
+            except Exception:  # noqa: BLE001
+                pass
+            raise
+        else:
+            state.done = True
+            state.note = _result_note(prog.result)
+            clear_tool_status()
+            try:
+                console.print(state.render(), no_wrap=True, overflow="ellipsis")
+            except Exception:  # noqa: BLE001
+                pass
+        return
+
     if name in _NO_LIVE or not live_ok(console):
         try:
             console.print(state.plain(), no_wrap=True, overflow="ellipsis")
@@ -255,6 +351,9 @@ class MarkdownStream:
 
     def feed(self, delta: str) -> None:
         self.parts.append(delta)
+        if _main_tui():
+            # 固定输入行模式下正文不在 live 区里画;状态栏至少让人知道还在出字。
+            set_stream_status(len(self.text))
         if not live_ok(self.console):
             return
         now = time.monotonic()
@@ -294,6 +393,8 @@ class MarkdownStream:
     def finish(self) -> str:
         """收掉 live 区,把完整正文正式渲染一遍(只渲染一次)。"""
         text = self.text
+        if _main_tui():
+            clear_stream_status()
         if self.live is not None:
             try:
                 self.live.stop()
@@ -311,6 +412,8 @@ class MarkdownStream:
 
     def abort(self) -> None:
         """流式中途被打断/出错:收掉 live 区,把已经收到的部分留在屏幕上。"""
+        if _main_tui():
+            clear_stream_status()
         if self.live is None:
             return
         text = self.text

@@ -9,8 +9,9 @@ import signal
 # 启动后一两秒内按 Ctrl+C,进程直接以 0xC000013A(被 Ctrl+C 结束)退出,连一句提示都没有。
 # 用户完全可能因为"怎么还没起来"而按一下,于是看起来就像"Ctrl+C 就是把程序关掉"。
 #
-# 进入 REPL 之前会在 cli._session_loop 里恢复成默认处理(见那里的 restore)。那之后
-# Ctrl+C 由 REPL 自己接:只清空输入 / 打断当前一轮,**永不退出**;退出走 /exit 或 Ctrl+D。
+# 进入 REPL 之前会恢复成默认处理:逐行模式在 cli._session_loop,固定输入行在
+# tui.TUI.run。那之后 Ctrl+C 由输入层自己接:只清空输入 / 打断当前一轮,**永不退出**;
+# 退出走 /exit。
 signal.signal(signal.SIGINT, signal.SIG_IGN)
 
 from agent.cli import main  # noqa: E402  (必须在上面那行之后再导入)

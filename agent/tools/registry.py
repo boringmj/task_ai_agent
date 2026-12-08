@@ -299,6 +299,10 @@ def dispatch_interruptibly(name: str, arguments: str) -> str:
     threading.Thread(target=worker, daemon=True, name=f"tool-{name}").start()
     try:
         while True:
+            # 跨线程取消(见 ctx.cancel_requested)。抛出来由下面的 except 统一收尾:
+            # 先看结果是不是刚好回来了,再调 cancel 钩子,最后原样抛出。
+            if ctx.cancel_requested():
+                raise KeyboardInterrupt
             try:
                 kind, value = box.get(timeout=_LONG_POLL)
             except queue.Empty:

@@ -1,0 +1,480 @@
+"""L2 固定输入行的**非终端**部分:选择开关、确认请求、输入路由、取消。
+
+真正的 prompt_toolkit 界面没法在 pytest 里跑(它要控制台),但最容易错的不是画界面,
+而是**线程边界上的语义**:确认请求怎么交接、接管时字去哪里、轮内输入排到哪、
+Ctrl+C 怎么变成事件。这些都能在这里钉住。
+"""
+from __future__ import annotations
+
+import io
+import queue
+import threading
+import time
+
+import pytest
+from rich.console import Console
+
+from agent import cli, ctx, tasks, tui
+
+
+@pytest.fixture(autouse=True)
+def _drain_confirm():
+    """确认请求是模块级队列;上一条用例的残留不能飘到下一条。"""
+    def drain():
+        while True:
+            try:
+                tui._CONFIRM_Q.get_nowait()
+            except queue.Empty:
+                return
+    drain()
+    yield
+    drain()
+
+
+def _quiet(monkeypatch):
+    out = io.StringIO()
+    monkeypatch.setattr(cli, "console", Console(file=out, width=80))
+    return out
+
+
+class _FakeStd:
+    def __init__(self, tty: bool):
+        self._tty = tty
+
+    def isatty(self):
+        return self._tty
+
+
+class _Alive:
+    def is_alive(self):
+        return True
+
+
+# ============================== 开关 ==============================
+
+def test_tui_requires_a_real_terminal(monkeypatch):
+    monkeypatch.setenv("AGENT_TUI", "1")
+    monkeypatch.setattr(tui.sys, "stdin", _FakeStd(False))
+    monkeypatch.setattr(tui.sys, "stdout", _FakeStd(False))
+    assert tui.available() is False
+
+
+def test_tui_can_be_turned_off(monkeypatch):
+    monkeypatch.setenv("AGENT_TUI", "0")
+    monkeypatch.setattr(tui.sys, "stdin", _FakeStd(True))
+    monkeypatch.setattr(tui.sys, "stdout", _FakeStd(True))
+    assert tui.available() is False
+
+
+def test_tui_is_available_on_a_real_terminal(monkeypatch):
+    monkeypatch.setenv("AGENT_TUI", "auto")
+    monkeypatch.setattr(tui.sys, "stdin", _FakeStd(True))
+    monkeypatch.setattr(tui.sys, "stdout", _FakeStd(True))
+    # 测试机不一定是开了 VT 的 Windows 11;这条只验开关逻辑,不验老控制台。
+    monkeypatch.setattr(tui, "core_console",
+                        type("_C", (), {"legacy_windows": False})())
+    assert tui.available() is True
+
+
+# ============================== manual 确认 ==============================
+
+def test_confirm_request_is_answered_by_the_ui(monkeypatch):
+    _quiet(monkeypatch)
+    box: dict = {}
+
+    def worker():
+        box["answer"] = tui._confirm_host_shell("标题", "命令正文", timeout=5)
+
+    th = threading.Thread(target=worker, daemon=True)
+    th.start()
+    req = tui._CONFIRM_Q.get(timeout=2)
+    assert req.title == "标题" and "命令正文" in req.body
+    req.answer = True
+    req.done.set()
+    th.join(2)
+    assert box["answer"] is True
+
+
+def test_confirm_times_out_as_deny(monkeypatch):
+    _quiet(monkeypatch)
+    started = time.time()
+    assert tui._confirm_host_shell("标题", "正文", timeout=0.3) is False
+    assert time.time() - started < 2
+    req = tui._CONFIRM_Q.get_nowait()
+    assert req.expired is True
+
+
+def test_confirm_honors_the_host_stop_event(monkeypatch):
+    _quiet(monkeypatch)
+    me = ctx.AgentCtx(role="main")
+    stop = threading.Event()
+    me.host_confirm_stop = stop
+    box: dict = {}
+
+    def worker():
+        with ctx.use(me):
+            box["answer"] = tui._confirm_host_shell("标题", "正文", timeout=5)
+
+    th = threading.Thread(target=worker, daemon=True)
+    th.start()
+    tui._CONFIRM_Q.get(timeout=2)
+    stop.set()
+    th.join(2)
+    assert box["answer"] is False
+
+
+# ============================== 换行键 ==============================
+
+def test_shift_and_ctrl_enter_become_newline():
+    """事件层:Shift+Enter / Ctrl+Enter -> ControlJ;无修饰 Enter -> ControlM。"""
+    if tui._ShiftEnterReader is None:
+        pytest.skip("非 Windows 或没有 prompt_toolkit")
+    from prompt_toolkit.input.win32 import KEY_EVENT_RECORD
+
+    reader = object.__new__(tui._ShiftEnterReader)
+
+    def ev(ch, state):
+        e = KEY_EVENT_RECORD()
+        e.KeyDown = 1
+        e.RepeatCount = 1
+        e.VirtualKeyCode = 0x0D
+        e.VirtualScanCode = 0x1C
+        e.uChar.UnicodeChar = ch
+        e.ControlKeyState = state
+        return e
+
+    for state in (0x0010, 0x0008, 0x0018):       # Shift / Ctrl / 两者
+        keys = reader._event_to_key_presses(ev("\r", state))
+        assert [str(k.key) for k in keys] == ["Keys.ControlJ"]
+    keys = reader._event_to_key_presses(ev("\r", 0))
+    assert [str(k.key) for k in keys] == ["Keys.ControlM"], "普通 Enter 必须仍是提交"
+
+
+def test_enter_submits_and_control_j_inserts_a_newline():
+    """绑定层:多行编辑区里 c-m 提交、c-j 换行。"""
+    from prompt_toolkit import PromptSession
+    from prompt_toolkit.input import create_pipe_input
+    from prompt_toolkit.output import DummyOutput
+
+    with create_pipe_input() as inp:
+        s = PromptSession(input=inp, output=DummyOutput(), multiline=True,
+                          key_bindings=tui._enter_bindings())
+        box: dict = {}
+
+        def work():
+            box["v"] = s.prompt("> ")
+
+        th = threading.Thread(target=work, daemon=True)
+        th.start()
+        time.sleep(0.2)
+        for key in ["abc", "\n", "def", "\r"]:
+            inp.send_text(key)
+            time.sleep(0.1)
+        th.join(2)
+
+    assert box.get("v") == "abc\ndef"
+
+
+# ============================== 输入路由 ==============================
+
+def test_attached_input_goes_to_the_subagent(monkeypatch):
+    _quiet(monkeypatch)
+    calls = []
+    monkeypatch.setattr(tasks, "attached", lambda: "t2")
+    monkeypatch.setattr(tasks, "tell", lambda tid, text: calls.append((tid, text)) or "ok")
+    t = tui.TUI([], "s")
+
+    t._submit("补充一句")
+
+    assert calls == [("t2", "补充一句")]
+    assert t.turn is None
+
+
+def test_command_while_a_turn_runs_is_queued(monkeypatch):
+    _quiet(monkeypatch)
+    monkeypatch.setattr(tasks, "attached", lambda: None)
+    t = tui.TUI([], "s")
+    t.turn = _Alive()
+
+    t._submit("/help")
+
+    assert t.pending_commands == ["/help"]
+
+
+def test_message_while_a_turn_runs_goes_to_pending_input(monkeypatch):
+    _quiet(monkeypatch)
+    monkeypatch.setattr(tasks, "attached", lambda: None)
+    c = ctx.AgentCtx(role="main")
+    with ctx.use(c):
+        t = tui.TUI([], "s")
+        t.turn = _Alive()
+        t._submit("补充一句")
+
+    assert c.pending_input == ["补充一句"]
+
+
+def test_cancel_sets_the_event():
+    c = ctx.AgentCtx(role="main")
+    c.cancel_event = threading.Event()
+    with ctx.use(c):
+        tui.TUI([], "s")._cancel()
+    assert c.cancel_event.is_set()
+
+
+def test_the_turn_worker_runs_in_the_main_context_and_clears_cancel(monkeypatch):
+    c = ctx.AgentCtx(role="main")
+    seen: dict = {}
+
+    def fake_run(messages, text):
+        seen["role"] = ctx.current().role
+        seen["cancel"] = ctx.current().cancel_event is not None
+        seen["text"] = text
+
+    monkeypatch.setattr(cli, "_run_turn", fake_run)
+    with ctx.use(c):
+        t = tui.TUI([], "s")
+        t._start_turn("你好")
+        t.turn.join(2)
+
+    assert seen == {"role": "main", "cancel": True, "text": "你好"}
+    assert c.cancel_event is None, "一轮结束后要清掉,下一轮才能换新的 Event"
+
+
+# ============================== 唤醒判断 ==============================
+
+def test_ask_confirm_routes_y_to_the_request(monkeypatch):
+    import time as _time
+
+    from prompt_toolkit import PromptSession
+    from prompt_toolkit.input import create_pipe_input
+    from prompt_toolkit.output import DummyOutput
+
+    _quiet(monkeypatch)
+    with create_pipe_input() as inp:
+        session = PromptSession(input=inp, output=DummyOutput(), refresh_interval=0.1)
+        t = tui.TUI([], "s", session=session)
+        req = tui._Confirm(title="标题", body="正文", deadline=_time.time() + 5)
+        t.confirm = req
+        th = threading.Thread(target=lambda: t._ask_confirm(req), daemon=True)
+        th.start()
+        _time.sleep(0.3)
+        inp.send_text("y\r")
+        th.join(2)
+
+    assert req.answer is True
+    assert req.done.is_set()
+    assert t.confirm is None
+
+
+def test_the_loop_answers_a_manual_confirm(monkeypatch):
+    """工作线程的确认请求真的会被 UI 循环接住,并把 y 送回工作线程。"""
+    import contextlib
+
+    import prompt_toolkit.patch_stdout as patch_mod
+    from prompt_toolkit import PromptSession
+    from prompt_toolkit.input import create_pipe_input
+    from prompt_toolkit.output import DummyOutput
+
+    _quiet(monkeypatch)
+    monkeypatch.setattr(patch_mod, "patch_stdout",
+                        lambda *a, **k: contextlib.nullcontext())
+    seen: dict = {}
+
+    def fake_run(messages, text):
+        seen["allowed"] = ctx.current().confirm("标题", "命令正文", timeout=5)
+
+    monkeypatch.setattr(cli, "_run_turn", fake_run)
+
+    with create_pipe_input() as inp:
+        session = PromptSession(input=inp, output=DummyOutput(), refresh_interval=0.1)
+        c = ctx.AgentCtx(role="main")
+        t = tui.TUI([], "s", session=session)
+
+        def loop():
+            with ctx.use(c):
+                t.run()
+
+        th = threading.Thread(target=loop, daemon=True)
+        th.start()
+        time.sleep(0.3)
+        inp.send_text("跑一下\r")
+        # 等 UI 把请求从队列取走(或者至少已经入队)
+        deadline = time.time() + 3
+        while time.time() < deadline and not (t.confirm or not tui._CONFIRM_Q.empty()):
+            time.sleep(0.05)
+        time.sleep(0.2)
+        inp.send_text("y\r")
+        deadline = time.time() + 3
+        while time.time() < deadline and "allowed" not in seen:
+            time.sleep(0.05)
+        inp.send_text("/exit\r")
+        th.join(3)
+
+    assert seen.get("allowed") is True
+    assert not th.is_alive()
+
+
+def test_ctrl_c_cancels_the_turn_without_exiting(monkeypatch):
+    """Ctrl+C 打在输入框上:置工作线程的 cancel_event,程序继续跑。"""
+    import contextlib
+
+    import prompt_toolkit.patch_stdout as patch_mod
+    from prompt_toolkit import PromptSession
+    from prompt_toolkit.input import create_pipe_input
+    from prompt_toolkit.output import DummyOutput
+
+    _quiet(monkeypatch)
+    monkeypatch.setattr(patch_mod, "patch_stdout",
+                        lambda *a, **k: contextlib.nullcontext())
+    seen: dict = {}
+
+    def fake_run(messages, text):
+        ev = ctx.current().cancel_event
+        deadline = time.time() + 3
+        while time.time() < deadline:
+            if ev is not None and ev.is_set():
+                seen["cancelled"] = True
+                return
+            time.sleep(0.05)
+        seen["cancelled"] = False
+
+    monkeypatch.setattr(cli, "_run_turn", fake_run)
+
+    with create_pipe_input() as inp:
+        session = PromptSession(input=inp, output=DummyOutput(), refresh_interval=0.1)
+        c = ctx.AgentCtx(role="main")
+        t = tui.TUI([], "s", session=session)
+
+        def loop():
+            with ctx.use(c):
+                t.run()
+
+        th = threading.Thread(target=loop, daemon=True)
+        th.start()
+        time.sleep(0.3)
+        inp.send_text("跑一下\r")
+        time.sleep(0.3)
+        inp.send_text("\x03")          # Ctrl+C
+        deadline = time.time() + 3
+        while time.time() < deadline and "cancelled" not in seen:
+            time.sleep(0.05)
+        inp.send_text("/exit\r")
+        th.join(3)
+
+    assert seen.get("cancelled") is True, "Ctrl+C 没有传到工作线程"
+    assert not th.is_alive(), "Ctrl+C 把输入循环弄没了"
+
+
+def test_the_prompt_and_status_bar_are_drawn(monkeypatch):
+    """注入一个真 VT 输出,确认提示符和底部状态栏真的画出来了(不只是逻辑跑通)。"""
+    import contextlib
+
+    import prompt_toolkit.patch_stdout as patch_mod
+    from prompt_toolkit import PromptSession
+    from prompt_toolkit.data_structures import Size
+    from prompt_toolkit.input import create_pipe_input
+    from prompt_toolkit.output.vt100 import Vt100_Output
+
+    _quiet(monkeypatch)
+    monkeypatch.setattr(patch_mod, "patch_stdout",
+                        lambda *a, **k: contextlib.nullcontext())
+    monkeypatch.setattr(cli, "_run_turn", lambda messages, text: None)
+
+    buf = io.StringIO()
+    with create_pipe_input() as inp:
+        c = ctx.AgentCtx(role="main")
+        t = tui.TUI([], "s")
+        t.session = PromptSession(
+            input=inp,
+            output=Vt100_Output(buf, lambda: Size(rows=24, columns=80),
+                                enable_cpr=False),
+            rprompt=t._rprompt,
+            refresh_interval=0.1,
+        )
+
+        def loop():
+            with ctx.use(c):
+                t.run()
+
+        th = threading.Thread(target=loop, daemon=True)
+        th.start()
+        time.sleep(0.5)
+        inp.send_text("/exit\r")
+        th.join(3)
+
+    rendered = buf.getvalue()
+    assert "你 > " in rendered, "提示符没画出来"
+    # 右侧状态单独验:空闲时为空,有活时才出现。
+    assert "".join(fragment[1] for fragment in t._rprompt()) == ""
+    t.turn = _Alive()
+    assert "正在处理" in "".join(fragment[1] for fragment in t._rprompt())
+    assert not th.is_alive()
+
+
+def test_the_whole_loop_works_through_a_pipe(monkeypatch):
+    """用 prompt_toolkit 的 pipe 输入把主循环跑一遍:提交 -> 后台一轮 -> /exit。
+
+    这不能替代真终端上的观感测试,但能把「prompt 返回值 / 唤醒 / 退出」这些最容易
+    写错的接线钉住 —— 比如监视器让出提示符时返回的是哨兵,不是用户输入。
+    """
+    import contextlib
+
+    import prompt_toolkit.patch_stdout as patch_mod
+    from prompt_toolkit import PromptSession
+    from prompt_toolkit.input import create_pipe_input
+    from prompt_toolkit.output import DummyOutput
+
+    _quiet(monkeypatch)
+    monkeypatch.setattr(patch_mod, "patch_stdout",
+                        lambda *a, **k: contextlib.nullcontext())
+    seen = []
+
+    def fake_run(messages, text):
+        seen.append(text)
+
+    monkeypatch.setattr(cli, "_run_turn", fake_run)
+
+    with create_pipe_input() as inp:
+        session = PromptSession(input=inp, output=DummyOutput(), refresh_interval=0.1)
+        c = ctx.AgentCtx(role="main")
+        t = tui.TUI([], "s", session=session)
+
+        def loop():
+            # ContextVar 不跟着新线程走 —— 测试线程也得自己进主 agent 的上下文,
+            # 和 _turn_worker 里是同一个规矩。
+            with ctx.use(c):
+                t.run()
+
+        th = threading.Thread(target=loop, daemon=True)
+        th.start()
+        time.sleep(0.3)
+        inp.send_text("你好\r")
+        time.sleep(0.3)
+        inp.send_text("/exit\r")
+        th.join(3)
+
+    assert not th.is_alive(), "输入循环没有退出"
+    assert seen == ["你好"], "提交的话没有进后台一轮"
+
+
+def test_should_wake_for_queued_commands_and_finished_turns(monkeypatch):
+    monkeypatch.setattr(cli, "_has_pending_work", lambda: False)
+    t = tui.TUI([], "s")
+    assert t._should_wake() is False
+
+    t.pending_commands.append("/help")
+    assert t._should_wake() is True
+
+    t.pending_commands.clear()
+    t.turn = _Alive()
+    assert t._should_wake() is False, "一轮还在跑,别踢提示符"
+
+    class _Dead:
+        def is_alive(self):
+            return False
+
+    t.turn = _Dead()
+    assert t._should_wake() is True
+
+    t.confirm = tui._Confirm(title="t", body="b", deadline=time.time() + 5)
+    assert t._should_wake() is False, "正在等 y/n,别把确认提示符踢掉"

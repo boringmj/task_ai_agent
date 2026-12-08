@@ -53,6 +53,8 @@ def cmd_reset(ctx: Context) -> str:
     agent_ctx.current().user_turns.clear()
     agent_ctx.current().host_history.clear()
     agent_ctx.current().host_denied.clear()
+    # 轮内打到一半、还没被下一轮取走的输入也属于旧对话;重置后不该再送进去。
+    agent_ctx.current().pending_input.clear()
     # **后台宿主机命令也要收掉。** 它们是上一段对话的活,继续跑只会写进一个没人再读的
     # 上下文,而且它们跑完的通报会落进刚清空的新对话。
     from ..hostguard import jobs
@@ -204,6 +206,8 @@ def cmd_switch(ctx: Context) -> str:
     agent_ctx.current().host_envelope = host_envelope.for_session(target)
     agent_ctx.current().host_history.clear()
     agent_ctx.current().host_denied.clear()
+    # 旧会话里没送出去的轮内输入跟着会话走,别带进新会话。
+    agent_ctx.current().pending_input.clear()
     _sync_info(ctx.messages)
 
     # **先把旧会话的子 agent 停掉。** 它们是在那段对话的上下文里派的活,结果也只通报给

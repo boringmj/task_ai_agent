@@ -310,6 +310,15 @@ def stream_model(messages: list[dict]) -> tuple[str, list[dict], str]:
     stream = client.chat.completions.create(**request)
     try:
         for chunk in stream:
+            # 跨线程取消(见 ctx.cancel_requested)。每帧检查一次 —— 流在等下一帧时
+            # 卡在 HTTP 读里,和键盘中断一样只能等它回来;但至少不会把这一帧之后的内容
+            # 继续画完、再接着调工具。
+            if ctx.cancel_requested():
+                try:
+                    stream.close()
+                except Exception:  # noqa: BLE001 - 关不掉就算了,下面照样抛中断
+                    pass
+                raise KeyboardInterrupt
             _record_usage(getattr(chunk, "usage", None))
             if want_title:
                 # 流式下标题在最后一个 chunk 的 delta.title;也兼容顶层的 title。

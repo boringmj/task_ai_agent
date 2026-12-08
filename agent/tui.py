@@ -1,0 +1,652 @@
+"""L2:常驻输入行(交互式终端)。
+
+**它解决的到底是什么**:老 REPL 一轮是**同步**跑在主线程里的 —— 模型/工具不结束,
+`_read_multiline` 就不会被调用,用户看起来像被锁死。这里把一轮放进工作线程,主线程
+只负责 prompt_toolkit 的输入行:输出由 `patch_stdout` 让到输入行上面。**它不是全屏
+TUI,也不是固定底部面板** —— 输入行会随输出重绘(见 README 的已知限制)。
+Ctrl+C 不再靠主线程抛 `KeyboardInterrupt`(工作线程收不到),改成 UI 线程置
+`ctx.cancel_event`,由 stream / 长工具轮询 / 步间三处自己检查。
+
+**只在真终端上启用**(见 cli.main)。管道/重定向/测试仍走老的 `cli._session_loop`:
+它们要的是完整、可解析的逐行文本,不是光标控制。
+
+**和老 REPL 的分工**:
+  · 启动(`_bootstrap_session`)、指令处理(`_handle_command`)、一轮的执行(`_run_turn`)
+    都是同一份代码 —— 差别只在输入方式、Ctrl+C 和 manual 确认怎么接;
+  · rich 的 `Live` 在这里让位给输入行右侧的状态(`ui.TUI_ACTIVE`),否则两套光标
+    控制会互相擦;
+  · 正文不再边到边画(那需要 Live),但每收到一段会更新右侧状态的字数;完整正文在
+    轮末由 cli 一次性渲染。
+"""
+from __future__ import annotations
+
+import os
+import queue
+import signal
+import sys
+import threading
+import time
+from dataclasses import dataclass, field
+
+from . import cli, ctx, tasks, ui
+from .core import console as core_console
+
+# 老 REPL 的 _IDLE 是"先别等输入,回去看看后台";这里是 prompt_toolkit 的退出结果。
+_TUI_IDLE = object()
+
+_YES = {"y", "yes", "是", "允许", "执行", "ok", "确认"}
+_NO = {"n", "no", "否", "拒绝", "取消", "cancel", "q", ""}
+
+# 工作线程里的 manual 确认请求 -> UI 线程。**queue 而不是共享变量**:两边都可能先到,
+# 而且确认可能因为超时/中断而作废,队列让作废请求自然被跳过。
+_CONFIRM_Q: "queue.Queue[_Confirm]" = queue.Queue()
+
+
+@dataclass
+class _Confirm:
+    title: str
+    body: str
+    deadline: float
+    answer: bool | None = None
+    done: threading.Event = field(default_factory=threading.Event)
+    expired: bool = False
+
+
+def _enable_vt() -> bool:
+    """尽力给 stdout 打开 VT 处理。成功返回 True;非 Windows 视为成功。
+
+    rich 在 import 时就按**当时的**控制台模式决定了 `legacy_windows`。Windows 上
+    这个位默认可能没开 —— 那样 rich 会用 Win32 legacy 渲染,直接写控制台句柄、
+    绕开 `patch_stdout`,把输入行冲烂。所以进入 TUI 前显式打开它,并把 rich 那个
+    标记改掉;打不开就说明是老控制台,退回逐行。
+    """
+    if sys.platform != "win32":
+        return True
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.GetStdHandle.restype = wintypes.HANDLE
+        kernel32.GetStdHandle.argtypes = [wintypes.DWORD]
+        kernel32.GetConsoleMode.argtypes = [wintypes.HANDLE,
+                                            ctypes.POINTER(wintypes.DWORD)]
+        kernel32.SetConsoleMode.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        handle = kernel32.GetStdHandle(-11 & 0xFFFFFFFF)   # STD_OUTPUT_HANDLE
+        mode = wintypes.DWORD()
+        if not kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
+            return False
+        if mode.value & 0x0004:                       # ENABLE_VIRTUAL_TERMINAL_PROCESSING
+            return True
+        return bool(kernel32.SetConsoleMode(handle, mode.value | 0x0004))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def available() -> bool:
+    """这次该不该用固定输入行。
+
+    `AGENT_TUI=0` 强制回老 REPL;默认 auto:真终端 + prompt_toolkit 装得上才用。
+    管道/重定向/测试一律 false —— 它们不能承受光标控制。
+    """
+    mode = os.environ.get("AGENT_TUI", "auto").strip().lower()
+    if mode in ("0", "false", "off", "no", "否"):
+        return False
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        return False
+    if getattr(core_console, "is_dumb_terminal", False):
+        return False
+    if getattr(core_console, "legacy_windows", False):
+        if not _enable_vt():
+            return False
+        try:
+            core_console.legacy_windows = False   # rich 改用 ANSI,才能走 patch_stdout
+        except Exception:  # noqa: BLE001
+            return False
+    try:
+        import prompt_toolkit  # noqa: F401 - 只探可用性
+    except Exception:  # noqa: BLE001 - 没装就退回逐行
+        return False
+    return True
+
+
+def _confirm_host_shell(title: str, body: str, timeout: float = 90.0) -> bool:
+    """工作线程里的 manual 确认:把请求交给 UI,等它答复(y/n)。
+
+    命令正文由**程序**原样打印,不经过模型转述;UI 只负责把 y/n 收回来。
+    超时/被 Ctrl+C 打断都按拒绝处理 —— 不能把一轮挂死。
+    """
+    req = _Confirm(title=title, body=body, deadline=time.time() + timeout)
+    try:
+        cli.console.print("─" * 46, style="dim")
+        cli.console.print(f"! {title}", style="yellow", markup=False)
+        cli.console.print(body, markup=False)
+        cli.console.print(f"[y] 执行   [n] 拒绝   ({int(timeout)} 秒无响应按拒绝)",
+                          style="dim", markup=False)
+    except Exception:  # noqa: BLE001 - 打不出来也要继续等答复
+        pass
+    _CONFIRM_Q.put(req)
+    while not req.done.wait(0.25):
+        stop = getattr(ctx.current(), "host_confirm_stop", None)
+        if stop is not None and stop.is_set():
+            req.answer = False
+            req.expired = True
+            req.done.set()
+            try:
+                cli.console.print("\n已中断,按拒绝处理。", style="dim", markup=False)
+            except Exception:  # noqa: BLE001
+                pass
+            return False
+        if time.time() >= req.deadline:
+            req.answer = False
+            req.expired = True
+            req.done.set()
+            try:
+                cli.console.print("\n等待超时,已拒绝。", style="dim", markup=False)
+            except Exception:  # noqa: BLE001
+                pass
+            return False
+    return bool(req.answer)
+
+
+# prompt_toolkit 的 Windows 输入层有两套读法:
+#   · Vt100ConsoleInputReader:现代 Windows 默认走它,但 `_get_keys` **只转发 u_char**,
+#     把 ControlKeyState 丢了 —— Shift+Enter / Ctrl+Enter 和 Enter 完全一样;
+#   · ConsoleInputReader:读 KEY_EVENT_RECORD,能看到修饰键。
+# 所以 TUI 强制用后者,并在事件层把「带 Shift/Ctrl 的 Enter」收成 ControlJ(=换行);
+# 无修饰的 Enter 仍是 ControlM(=提交)。这样不需要终端支持 CSI-u / kitty 协议。
+try:
+    from prompt_toolkit.input.win32 import ConsoleInputReader as _ConsoleInputReader
+    from prompt_toolkit.key_binding.key_processor import KeyPress as _KeyPress
+    from prompt_toolkit.keys import Keys as _Keys
+except Exception:  # noqa: BLE001 - 非 Windows / 没装 prompt_toolkit
+    _ConsoleInputReader = None
+    _KeyPress = None
+    _Keys = None
+
+
+if _ConsoleInputReader is not None:
+
+    class _ShiftEnterReader(_ConsoleInputReader):
+        """把 Shift+Enter 和 Ctrl+Enter 变成 ControlJ,其余键保持原样。"""
+
+        def _event_to_key_presses(self, ev):
+            state = ev.ControlKeyState
+            ctrl = state & (self.LEFT_CTRL_PRESSED | self.RIGHT_CTRL_PRESSED)
+            if ev.KeyDown and ev.VirtualKeyCode == 0x0D and (
+                    state & self.SHIFT_PRESSED or ctrl):
+                return [_KeyPress(_Keys.ControlJ, "\n")]
+            return super()._event_to_key_presses(ev)
+
+else:
+    _ShiftEnterReader = None
+
+
+def _make_input():
+    """TUI 的输入口:Windows 上用能看见修饰键的 ConsoleInputReader。"""
+    from prompt_toolkit.input import create_input
+
+    if sys.platform != "win32" or _ShiftEnterReader is None:
+        return create_input()
+
+    from prompt_toolkit.input.win32 import Win32Input
+
+    inp = Win32Input()
+    old = inp.console_input_reader
+    try:
+        old.close()
+    except Exception:  # noqa: BLE001
+        pass
+    inp._use_virtual_terminal_input = False   # 不要走丢修饰键的那条路
+    inp.console_input_reader = _ShiftEnterReader()
+    return inp
+
+
+def _enter_bindings():
+    """Enter 提交、ControlJ(Shift/Ctrl+Enter 映射而来)换行。
+
+    `multiline=True` 让 prompt_toolkit 用多行编辑区显示换行;默认的 Enter 在
+    multiline 下是换行,这里显式绑成提交,和用户要的「Enter 提交」一致。
+    """
+    from prompt_toolkit.key_binding import KeyBindings
+
+    kb = KeyBindings()
+
+    @kb.add("c-m")
+    def _submit(event):
+        event.current_buffer.validate_and_handle()
+
+    @kb.add("c-j")
+    def _newline(event):
+        event.current_buffer.insert_text("\n")
+
+    # 非 VT 输入路径下,Ctrl+Enter 可能被拆成 Escape + ControlJ。
+    @kb.add("escape", "c-j")
+    def _newline2(event):
+        event.current_buffer.insert_text("\n")
+
+    return kb
+
+
+class TUI:
+    """主线程:输入框 + 后台一轮。所有 prompt_toolkit 对象只在主线程用。"""
+
+    def __init__(self, messages: list[dict], session_id: str, session=None) -> None:
+        self.messages = messages
+        self.session_id = session_id
+        self.session = session              # PromptSession;测试时注入 pipe 输入
+        self.turn: threading.Thread | None = None
+        self.pending_commands: list[str] = []
+        self.confirm: _Confirm | None = None
+        self.exit = False
+
+    # ---------------------------------------------------------------- 主循环
+
+    def run(self) -> None:
+        from prompt_toolkit import PromptSession
+        from prompt_toolkit.history import InMemoryHistory
+        from prompt_toolkit.patch_stdout import patch_stdout
+
+        # 启动期 agent.py 把 SIGINT 设成了忽略;这里把中断还给交互层。
+        # prompt_toolkit 在 prompt 期间会自己接 Ctrl+C(见下面的 KeyboardInterrupt)。
+        # 测试会在工作线程里跑这套循环 —— signal 只能在主线程设,设不了就算了
+        # (生产入口永远在主线程)。
+        try:
+            signal.signal(signal.SIGINT, signal.default_int_handler)
+        except ValueError:
+            pass
+        ctx.current().confirm = _confirm_host_shell
+        # 输入不再走旧的 _INPUT 队列;主 agent 的轮内输入由 _submit 追加到 pending_input。
+        ctx.current().input_poll = None
+        ui.set_tui(True)
+
+        try:
+            if self.session is None:
+                # 历史只放进程内:**不把用户敲过的话另写一份到磁盘**。对话本身已经落进
+                # 会话存档了;再开一个 history 文件只会多一份可能带敏感内容的副本。
+                self.session = PromptSession(
+                    history=InMemoryHistory(),
+                    input=_make_input(),
+                    # 多行编辑区:换行后输入区会向上长,而不是挤成一行。
+                    multiline=True,
+                    key_bindings=_enter_bindings(),
+                    # 状态放在输入行右侧,而不是底部工具栏:底部栏会把提示符顶到
+                    # 屏幕上方、中间留一大片空;右侧只在有事时出现,也不占行。
+                    rprompt=self._rprompt,
+                    refresh_interval=0.25,
+                    enable_history_search=True,
+                )
+
+            # **整个会话期间都代理 stdout**(不只是 prompt 那一刻)—— 工作线程的输出
+            # 可能正好落在两次 prompt 之间;那时没有 app,代理会直接写,也不会冲掉输入行。
+            with patch_stdout(raw=True):
+                while not self.exit:
+                    try:
+                        self._drain()
+                        if self.exit:
+                            break
+                        self._run_pending_commands()
+                        if self.exit:
+                            break
+                        req = self._take_confirm()
+                        if req is not None:
+                            self._ask_confirm(req)
+                            continue
+                        if self._start_pending_input():
+                            continue
+                        if self._start_idle_work():
+                            continue
+                        text = self.session.prompt(
+                            self._prompt(),
+                            pre_run=self._pre_run,
+                        )
+                    except KeyboardInterrupt:
+                        self._on_interrupt()
+                        continue
+                    except EOFError:
+                        # 控制台上 Ctrl+D 只是"想退出输入";退出仍然只认 /exit。
+                        cli.console.print("(退出用 /exit)", style="dim")
+                        continue
+                    if text is _TUI_IDLE:
+                        # 后台监视器让出的提示符:回去处理唤醒原因,这**不是**输入。
+                        continue
+                    self._submit(text)
+        finally:
+            self._shutdown()
+
+    # ---------------------------------------------------------------- 提示符 / 状态栏
+
+    def _prompt(self):
+        from prompt_toolkit.formatted_text import FormattedText
+        tid = tasks.attached()
+        if tid:
+            # 用 FormattedText 而不是字符串:提示符里的 [t2] 是**普通文字**,不能被
+            # 当成 HTML/markup 解析(和旧 REPL 的 `[t2] > ` 同一个理由)。
+            return FormattedText([("class:prompt", f"[{tid}] > ")])
+        return FormattedText([("class:prompt", "你 > ")])
+
+    def _rprompt(self):
+        from prompt_toolkit.formatted_text import FormattedText
+        if self.confirm is not None:
+            left = max(0, int(self.confirm.deadline - time.time()))
+            return FormattedText([("class:rprompt", f"确认[y/n] · 剩余 {left}s")])
+        status = ui.status_text()
+        if not status and self.turn is not None and self.turn.is_alive():
+            status = "正在处理…"
+        # 空闲时什么都不显示:输入行保持干净,提示符本身就是全部信息。
+        return FormattedText([("class:rprompt", status)]) if status else FormattedText()
+
+    # ---------------------------------------------------------------- 唤醒 / 收尾
+
+    def _pre_run(self) -> None:
+        from prompt_toolkit.application import get_app
+        app = get_app()
+        # 后台任务在 app 的 loop 里跑;app 退出时 prompt_toolkit 会取消它。
+        app.create_background_task(self._watch(app))
+
+    async def _watch(self, app) -> None:
+        import asyncio
+
+        while app.is_running:
+            await asyncio.sleep(0.2)
+            if not app.is_running:
+                return
+            # **用户正在打字时不让出提示符** —— app.exit() 会丢掉还没提交的输入。
+            # 等他自己回车(或清空)之后再处理后台的事。
+            if self._should_wake() and not self.session.default_buffer.text.strip():
+                try:
+                    app.exit(result=_TUI_IDLE)
+                except Exception:  # noqa: BLE001 - app 刚好已经结束,不用再管
+                    pass
+                return
+
+    def _should_wake(self) -> bool:
+        """有没有"不该等用户敲回车"的事:本轮结束、确认请求、排队指令、后台通报。"""
+        if self.confirm is not None:
+            return False                 # 正在等 y/n,别把确认提示符踢掉
+        if not _CONFIRM_Q.empty():
+            return True
+        if self.turn is not None:
+            return not self.turn.is_alive()
+        if self.pending_commands:
+            return True
+        if ctx.current().pending_input:
+            return True
+        try:
+            return cli._has_pending_work()
+        except Exception:  # noqa: BLE001 - 判断失败就当没有,别把循环弄崩
+            return False
+
+    def _drain(self) -> None:
+        """本轮已经结束就收线。**输入不在这里接** —— 先让排队指令跑完。"""
+        t = self.turn
+        if t is None:
+            # 没有正在跑的一轮,确认请求必然是旧一轮的残渣。
+            self._invalidate_confirms()
+            return
+        if not t.is_alive():
+            t.join()
+            self.turn = None
+            ctx.current().cancel_event = None
+            # 这一轮都结束了,还挂着的确认请求只可能来自已经被取消的那条工具线程;
+            # 不作废的话,它会跳出来让用户确认一件已经不会再执行的事。
+            self._invalidate_confirms()
+
+    def _invalidate_confirms(self) -> None:
+        if self.confirm is not None:
+            req = self.confirm
+            req.answer = False
+            req.expired = True
+            req.done.set()
+            self.confirm = None
+        while True:
+            try:
+                req = _CONFIRM_Q.get_nowait()
+            except queue.Empty:
+                return
+            req.answer = False
+            req.expired = True
+            req.done.set()
+
+    def _start_pending_input(self) -> bool:
+        """上一轮结束时没赶上下一个安全点的输入:单独起一轮把它送进去。
+
+        不这么做的话,那些行会留到用户下一次发言之后 —— 顺序就反了。
+        """
+        if self.turn is not None:
+            return False
+        if not ctx.current().pending_input:
+            return False
+        self._start_turn(None)
+        return True
+
+    def _start_idle_work(self) -> bool:
+        if self.turn is not None:
+            return False
+        try:
+            pending = cli._has_pending_work()
+        except Exception:  # noqa: BLE001
+            return False
+        if not pending:
+            return False
+        cli.console.print()
+        cli.console.print("(后台任务有结果,主 agent 主动处理)", style="dim")
+        self._start_turn(None)
+        return True
+
+    def _shutdown(self) -> None:
+        ev = getattr(ctx.current(), "cancel_event", None)
+        if ev is not None:
+            ev.set()
+        # 先作废确认请求,再等一轮结束 —— 否则工作线程可能正卡在「等 y/n」上,
+        # 白白等满 join 的超时。
+        self._invalidate_confirms()
+        if self.turn is not None and self.turn.is_alive():
+            self.turn.join(timeout=3)
+        ctx.current().cancel_event = None
+        ctx.current().confirm = None
+        # 万一是异常路径退出来的,提示符 app 可能还开着;收掉它再关 stdout 代理。
+        try:
+            app = getattr(self.session, "app", None)
+            if app is not None and app.is_running:
+                app.exit()
+        except Exception:  # noqa: BLE001
+            pass
+        ui.set_tui(False)
+
+    # ---------------------------------------------------------------- 输入分发
+
+    def _submit(self, text: str) -> None:
+        raw = (text or "").rstrip()
+        if not raw.strip():
+            return
+        # 一轮刚好在这行提交前结束:先把状态收干净,这行才不会当成"上一轮的输入"。
+        if self.turn is not None and not self.turn.is_alive():
+            self._drain()
+
+        tid = tasks.attached()
+        # 接管状态下,**不带头斜杠的话就是说给那个子 agent 的**(和旧 REPL 一致)。
+        if tid and not raw.lstrip().startswith("/"):
+            cli.console.print(tasks.tell(tid, raw), style="dim")
+            return
+        # 裸敲的 exit / quit 当成 /exit —— 但要在接管判断之后,否则接管时没法给
+        # 子 agent 发一句 "exit"。
+        if raw.strip().lower() in cli._EXIT_WORDS:
+            raw = "/exit"
+
+        is_cmd = raw.lstrip().startswith("/")
+        if is_cmd:
+            if self.turn is not None:
+                # 指令要改对话/会话/模式,不能和正在跑的一轮并发改。先排队;
+                # /exit 额外先把这一轮停下来,不然要等它自然结束才能退。
+                self.pending_commands.append(raw)
+                if raw.startswith("/exit"):
+                    self._cancel()
+                cli.console.print("(指令已排队,本轮结束后执行)", style="dim")
+                return
+            handled, should_exit = cli._handle_command(raw, self.messages)
+            if should_exit:
+                self.exit = True
+            elif not handled:
+                # 像 `/reports/x.md 看一下` 这种:不是指令,是一句话。
+                self._start_turn(raw)
+            return
+
+        if self.turn is not None:
+            # 交给模型的原话,**在下一个安全点**由 loop._take_pending 插进对话。
+            # 不能直接往 messages 里塞:它可能正卡在 tool 配对中间。
+            ctx.current().pending_input.append(raw)
+            cli.console.print("(已收到,下一步送达;Ctrl+C 停下这一轮)", style="dim")
+            return
+        self._start_turn(raw)
+
+    def _run_pending_commands(self) -> None:
+        while self.pending_commands and self.turn is None and not self.exit:
+            text = self.pending_commands.pop(0)
+            handled, should_exit = cli._handle_command(text, self.messages)
+            if should_exit:
+                self.exit = True
+                return
+            if not handled:
+                self._start_turn(text)
+                return
+
+    def _take_confirm(self) -> _Confirm | None:
+        while True:
+            try:
+                req = _CONFIRM_Q.get_nowait()
+            except queue.Empty:
+                return None
+            if req.done.is_set():        # 已经超时/中断的请求,跳过
+                continue
+            if self.turn is None or not self.turn.is_alive():
+                # 没有活着的一轮:这条请求只可能来自已经作废的工具线程。
+                req.answer = False
+                req.expired = True
+                req.done.set()
+                continue
+            self.confirm = req
+            return req
+
+    def _ask_confirm(self, req: _Confirm) -> None:
+        from prompt_toolkit.formatted_text import FormattedText
+        try:
+            while not req.done.is_set() and not self.exit:
+                try:
+                    text = self.session.prompt(
+                        FormattedText([("class:prompt", "确认[y/n] > ")]),
+                        pre_run=lambda: self._pre_confirm(req),
+                        rprompt=self._rprompt,
+                    )
+                except KeyboardInterrupt:
+                    req.answer = False
+                    req.expired = True
+                    req.done.set()
+                    self._cancel()
+                    cli.console.print("(已中断,按拒绝处理)", style="dim")
+                    break
+                except EOFError:
+                    continue
+                if text is _TUI_IDLE:
+                    # 监视器发现确认已经超时/被作废,让出了提示符。
+                    break
+                ans = text.strip().lower()
+                if ans in _YES:
+                    req.answer = True
+                    req.done.set()
+                    cli.console.print("已允许。", style="dim")
+                    break
+                if ans in _NO:
+                    req.answer = False
+                    req.done.set()
+                    cli.console.print("已拒绝。", style="dim")
+                    break
+                cli.console.print("请输入 y(执行)或 n(拒绝)。", style="dim")
+        finally:
+            self.confirm = None
+
+    def _pre_confirm(self, req: _Confirm) -> None:
+        from prompt_toolkit.application import get_app
+        app = get_app()
+        app.create_background_task(self._watch_confirm(app, req))
+
+    async def _watch_confirm(self, app, req: _Confirm) -> None:
+        import asyncio
+
+        while app.is_running and not req.done.is_set():
+            await asyncio.sleep(0.2)
+        if app.is_running:
+            # 工作线程已经超时/被中断 —— 把提示符收回来,别让用户对着一个
+            # 已经没有意义的 y/n 提示发呆。
+            try:
+                app.exit(result=_TUI_IDLE)
+            except Exception:  # noqa: BLE001
+                pass
+
+    # ---------------------------------------------------------------- 一轮
+
+    def _start_turn(self, text: str | None) -> None:
+        c = ctx.current()
+        # **Event 要在起线程之前挂上**:UI 线程按 Ctrl+C 时拿到的是同一个对象;
+        # 等线程起来再建会漏掉最开始那一下。
+        c.cancel_event = threading.Event()
+        self.turn = threading.Thread(
+            target=self._turn_worker, args=(c, text), daemon=True, name="agent-turn")
+        self.turn.start()
+
+    def _turn_worker(self, c, text: str | None) -> None:
+        try:
+            # ContextVar 不跟着新线程走(见 ctx.py):必须自己 use 主 agent 的上下文,
+            # 否则权限、输出口、用量全落到默认上下文里。
+            # **c 必须由 _start_turn 传进来** —— 工作线程里现取 `ctx.current()` 拿到的是
+            # 默认上下文,不是主 agent 那一份(实测:取消事件和权限全丢了)。
+            with ctx.use(c):
+                cli._run_turn(self.messages, text)
+        except BaseException as exc:  # noqa: BLE001 - 工作线程的异常不能把 UI 弄死
+            try:
+                cli.console.print(
+                    f"! 轮次异常:{type(exc).__name__}: {exc}",
+                    style="yellow", markup=False)
+            except Exception:  # noqa: BLE001
+                pass
+        finally:
+            c.cancel_event = None
+
+    def _cancel(self) -> None:
+        ev = getattr(ctx.current(), "cancel_event", None)
+        if ev is not None:
+            ev.set()
+
+    def _on_interrupt(self) -> None:
+        """Ctrl+C:打断当前操作,**永不退出程序**。"""
+        # 正在确认:先把它按拒绝收掉,再取消这一轮(和老 REPL 的落点一致)。
+        req = self.confirm
+        if req is not None:
+            req.answer = False
+            req.expired = True
+            req.done.set()
+            self.confirm = None
+        if self.turn is not None and self.turn.is_alive():
+            self._cancel()
+            try:
+                cli.console.print("(已请求停止这一轮…)", style="dim")
+            except Exception:  # noqa: BLE001
+                pass
+        else:
+            try:
+                cli.console.print("(Ctrl+C 只打断当前操作;退出用 /exit)", style="dim")
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            self.session.default_buffer.reset()   # 清掉没提交的半行
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def run() -> None:
+    """启动固定输入行。**启动期和指令处理复用 cli 的实现**,这里只换输入层。"""
+    messages, session_id = cli._bootstrap_session()
+    cli.console.print(
+        "回车提交;跑的时候也可以直接打字,消息会在下一步送达;"
+        "Ctrl+C 只打断当前操作,不会退出程序(退出用 /exit)。", style="dim")
+    TUI(messages, session_id).run()

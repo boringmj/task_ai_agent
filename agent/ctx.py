@@ -215,6 +215,11 @@ class AgentCtx:
     # 叫停旗子(见 tasks.kill)。线程没法从外面强杀,所以只能每步之间 check 一次 ——
     # 它**不打断正在跑的那一次工具调用**,但不会再多走一步。
     cancelled: bool = False
+    # 跨线程取消信号(见 tui.py / loop / llm / registry)。老 REPL 靠主线程的
+    # KeyboardInterrupt,不需要它;L2 把一轮放进工作线程后,UI 线程只能置这个 Event,
+    # 由 stream / 长工具轮询 / 步间三处自己检查并抛 KeyboardInterrupt。
+    # None = 没有正在跑的一轮(或老模式)。
+    cancel_event: object = None
 
     # ---- 长任务的取消钩子(见 tools/registry.dispatch_interruptibly)----
     # 阻塞的工具在执行期间把它挂上(容器工具挂的是 `docker kill`)。主线程收到 Ctrl+C
@@ -279,6 +284,16 @@ _current: ContextVar[AgentCtx] = ContextVar("agent_ctx", default=_DEFAULT)
 def current() -> AgentCtx:
     """现在是谁在干活。工具函数里随时可以调,不需要别人把上下文传进来。"""
     return _current.get()
+
+
+def cancel_requested() -> bool:
+    """当前这一轮是不是被 UI 线程要求停下了(见 AgentCtx.cancel_event)。
+
+    这是**跨线程**的那条路:UI 线程不能给工作线程抛 KeyboardInterrupt(那是主线程才有的
+    信号),只能置一个 Event,让循环在安全点自己检查。老 REPL 没有这个 Event,返回 False。
+    """
+    ev = getattr(_current.get(), "cancel_event", None)
+    return ev is not None and bool(ev.is_set())
 
 
 @contextmanager

@@ -362,6 +362,11 @@ def _run_turn(user_input: str | None, messages: list[dict], max_steps: int | Non
 
     auto_compressed = False
     for _ in range(steps):
+        # 跨线程取消:UI 线程置了 Event,就在这里抛,和按 Ctrl+C 走同一条收尾路径
+        # (见 cli._run_turn 的 KeyboardInterrupt 分支)。放在最前面:别让已经取消的一轮
+        # 再发一次请求、再起一次工具。
+        if ctx.cancel_requested():
+            raise KeyboardInterrupt
         # 每一步的开头先收通报 —— 这是"安全点"(见 _inject_notices:插在 tool 配对中间
         # 会让历史非法)。子 agent 干完了就在这儿被吸收进对话,**不用等用户再说话**。
         _inject_notices(messages)
@@ -380,6 +385,8 @@ def _run_turn(user_input: str | None, messages: list[dict], max_steps: int | Non
             # 它已经不在 needs_attention 里了)。
             reconcile_announced(messages)
             ctx.out().print(f"[自动压缩上下文] {note}", style="dim")
+        if ctx.cancel_requested():
+            raise KeyboardInterrupt
         try:
             content, tool_calls, reasoning = stream_model(messages)
         except Exception as exc:  # noqa: BLE001 - 网络/流中断,给提示而不是崩掉
@@ -432,6 +439,9 @@ def _run_turn(user_input: str | None, messages: list[dict], max_steps: int | Non
 
         # 被叫停了(见 tasks.kill)。**放在工具跑完之后 check** —— 正在执行的那次
         # 工具调用不打断,否则可能把它做到一半的文件留在那儿;但不会再走下一步。
+        # 跨线程取消也在这里兜一道:流没检查到、工具刚好在这之后返回,都不该再走一步。
+        if ctx.cancel_requested():
+            raise KeyboardInterrupt
         if ctx.current().cancelled:
             return "（已按用户要求中止。之前做完的部分都在对话里,没有被撤销。）"
 

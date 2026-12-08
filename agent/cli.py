@@ -538,9 +538,23 @@ def main() -> None:
     为什么要包这一层:待注入的图片、搜索配额、用量这些状态现在都挂在上下文上
     (见 agent/ctx.py)—— 整个会话——包括工具调用——必须跑在**主 agent 那个上下文里**,
     否则它们会落到 ctx 的兜底上下文上,用量统计和搜索配额就都不生效了。
+
+    输入层二选一:真终端 + prompt_toolkit → 固定输入行(L2,见 tui.py);
+    其余情况(管道/重定向/没装库/AGENT_TUI=0)→ 老的逐行 REPL。两条路共用启动、
+    指令处理和一流的执行,只有输入/Ctrl+C 不同。
     """
     with ctx.use(ctx.AgentCtx(role="main", fs=_main_grant())):
-        _session_loop()
+        from . import tui
+        if tui.available():
+            try:
+                tui.run()
+            except Exception as exc:  # noqa: BLE001 - 至少告诉用户怎么退回逐行
+                console.print(
+                    f"! 固定输入行出错({type(exc).__name__}: {exc})", style="yellow")
+                console.print("(可以设 AGENT_TUI=0 用逐行模式;这次按出错退出)", style="dim")
+                raise
+        else:
+            _session_loop()
 
 
 def _exit_or_detach() -> bool:
@@ -732,24 +746,18 @@ def _ensure_session_title(text: str) -> None:
     session.set_session_title(sid, _fallback_title(text))
 
 
-def _session_loop() -> None:
+def _bootstrap_session() -> tuple[list[dict], str]:
+    """把"启动到可以收输入"这一段做完,返回 (对话历史, 当前会话 id)。
+
+    老 REPL(`_session_loop`)和 L2 的固定输入行(`tui.py`)共用这一段 —— 会话恢复、
+    启动提示、历史重放是两条路都要的,**只写一份**。各自不同的只有输入方式和
+    Ctrl+C/取消的实现,那些留在各自的循环里。
+    """
     _make_stdio_forgiving()
-    # 宿主机命令的授权与确认钩子。信封在这里定下来,之后只有 /hostshell 能改;
-    # 确认钩子挂在主 agent 的上下文上,工具侧只认"有没有这个回调"。
+    # 宿主机命令的授权。信封在这里定下来,之后只有 /hostshell 能改;
+    # 确认钩子由各自的输入层挂上(老 REPL 是终端 y/n,L2 是 UI 弹确认)。
     from .hostguard import envelope as host_envelope
     ctx.current().host_envelope = host_envelope.from_env()
-    ctx.current().confirm = _confirm_host_shell
-    # 轮内也能直接打字:只有真终端才开。管道/重定向时每一行本来就算是下一轮输入,
-    # 中途抽走会打乱脚本的预期(它们要的是"一行一轮")。
-    if sys.stdin.isatty():
-        ctx.current().input_poll = _poll_input
-    # **读线程要等启动完再起**(见下面主循环前的那一处)。这里先不碰它。
-    #
-    # 原来是在这儿起的,结果实测出一个很难查的问题:启动期(导入/恢复会话/Docker 探活,
-    # 几秒)如果按了 Ctrl+C —— 这时中断被忽略,可**控制台那次读已经被打断了** ——
-    # 读线程会把后续的读全部当成 EOF,主循环一启动就拿到 None,直接 `再见。`。
-    # 表现出来就是"启动时按了下 Ctrl+C,程序没了"。读线程在没有输入可读的时候才起,
-    # 就不存在"被启动期的中断打断"这回事。
     messages: list[dict] = _system_messages()
     # 定下本次的活跃会话。规则(见 session._resolve_session):接回本工作区最后跑过的
     # 那一个,但**如果它正被另一个活着的 agent 用着,就另开一个新的**,不去抢 ——
@@ -791,8 +799,6 @@ def _session_loop() -> None:
             console.print(f"VM:{vm_autostart_note()}", style="dim")
     except Exception as exc:  # noqa: BLE001
         console.print(f"VM:启动失败(不影响 agent)—— {exc}", style="yellow")
-    console.print("多行输入用空行提交;跑的时候也可以直接打字,消息会在下一步送达;"
-                  "Ctrl+C 只打断当前操作,不会退出程序(退出用 /exit)。", style="dim")
     console.print("指令:" + "、".join(n for n, *_ in all_commands())
                   + f"(/help 有说明);上下文到 {AUTO_COMPACT_RATIO:.0%} 自动压缩。",
                   style="dim")
@@ -817,6 +823,64 @@ def _session_loop() -> None:
     loop.reconcile_announced(messages)
     _replay_history(history)   # 把上次对话按原样重放一遍，接着聊
     console.print()
+    return messages, session_id
+
+
+def _handle_command(text: str, messages: list[dict]) -> tuple[bool, bool]:
+    """跑一条终端指令。返回 (是否是指令, 是否该退出程序)。
+
+    两条输入路径共用:老 REPL 每句话都先走这里(不是指令就返回 (False, False) 交给
+    模型);L2 只在明确是指令时才走。**只声明"做了什么",收尾的副作用集中在这一处** ——
+    会话重置后要同步记忆、切会话后要重放,漏一处就会看到旧状态。
+    """
+    cmd_ctx = CommandContext(messages)
+    cmd_result = dispatch_command(text, cmd_ctx)
+    if cmd_result is None:
+        return False, False
+    # **还在接管里的 /exit:先退到主终端,别把整个程序关掉**(见 _exit_or_detach)
+    if "exit" in cmd_ctx.events and not _exit_or_detach():
+        return True, False
+    # 会话被重置 → 顺带说清虚拟机没跟着重置。为什么补在这层:只有装配层
+    # 同时认识"会话"和"VM"两边;命令层只声明事实,不去 import VM 模块。
+    if "session_reset" in cmd_ctx.events:
+        cmd_result += session_reset_hint()
+        # `/new` 只清对话、保留开头的 system 消息 —— 记忆那条要当场按磁盘
+        # 重读一次,否则用户刚清空的记忆还留在快照里(下一轮 `_run_turn`
+        # 也会兜底,但这里先对齐,命令返回后立刻看 messages 也是干净的)。
+        _sync_memory(messages)
+    if cmd_result:
+        # 用终端默认亮度,别加 dim —— dim 是留给背景信息的(Docker/VM 状态、
+        # 工作区路径那些)。命令结果是用户主动敲的、正要读的内容,/help 一次
+        # 列八条指令,暗色下几乎看不清。
+        #
+        # markup=False:指令的返回文本里**到处是方括号**,而且是当普通文字用的
+        # (「t1 [running]」「/subtasks t1 enter」)。开着 markup 会把它们当样式
+        # 标记:实测 `[running]` 被**静默吃掉**(列表里那个状态就这么没了,不报错),
+        # `[...]` 里带斜杠的则直接抛 MarkupError。指令输出是我们自己拼的纯文本,
+        # 从来没用过富文本标记,所以关掉它只有收益。
+        console.print(cmd_result, markup=False)
+    if "session_switched" in cmd_ctx.events:
+        # 切完会话,把新会话的历史按原样重放一遍 —— 只说一句"已切到 X",
+        # 用户看不到里面聊过什么。和启动时的重放共用同一套渲染,长得一样。
+        _replay_history(messages, source="刚切到的会话")
+        # 换会话也可能换到另一份磁盘现状 —— 记忆那条同样对一次
+        _sync_memory(messages)
+        # 切过来的这段历史里已经通报过的,别再喊一遍(和启动时同一个理由:
+        # delivered 只活在内存里,而任务属于某个会话,换个会话就该重新对一遍)
+        loop.reconcile_announced(messages)
+    return True, "exit" in cmd_ctx.events      # /exit、/quit —— 收尾动作由调用方做
+
+
+def _session_loop() -> None:
+    # 宿主机命令的确认钩子。信封由 _bootstrap_session 定,这里挂输入实现。
+    ctx.current().confirm = _confirm_host_shell
+    # 轮内也能直接打字:只有真终端才开。管道/重定向时每一行本来就算是下一轮输入,
+    # 中途抽走会打乱脚本的预期(它们要的是"一行一轮")。
+    if sys.stdin.isatty():
+        ctx.current().input_poll = _poll_input
+    messages, _session_id = _bootstrap_session()
+    console.print("多行输入用空行提交;跑的时候也可以直接打字,消息会在下一步送达;"
+                  "Ctrl+C 只打断当前操作,不会退出程序(退出用 /exit)。", style="dim")
 
     # **启动完成,把 Ctrl+C 还给 REPL。** `agent.py` 在导入前把它设成了忽略 —— 那一段
     # 没有任何东西接得住 KeyboardInterrupt(实测:启动后一两秒按 Ctrl+C,进程直接以
@@ -872,41 +936,10 @@ def _session_loop() -> None:
             #
             # 终端指令(/compact、/reset、/tokens…)。注册在 agent/commands/ 里,
             # 系统提示词中那段说明也由同一份注册表生成,不用两头各维护一遍。
-            cmd_ctx = CommandContext(messages)
-            cmd_result = dispatch_command(text, cmd_ctx)
-            if cmd_result is not None:
-                # **还在接管里的 /exit:先退到主终端,别把整个程序关掉**(见 _exit_or_detach)
-                if "exit" in cmd_ctx.events and not _exit_or_detach():
-                    continue
-                # 会话被重置 → 顺带说清虚拟机没跟着重置。为什么补在这层:只有装配层
-                # 同时认识"会话"和"VM"两边;命令层只声明事实,不去 import VM 模块。
-                if "session_reset" in cmd_ctx.events:
-                    cmd_result += session_reset_hint()
-                    # `/new` 只清对话、保留开头的 system 消息 —— 记忆那条要当场按磁盘
-                    # 重读一次,否则用户刚清空的记忆还留在快照里(下一轮 `_run_turn`
-                    # 也会兜底,但这里先对齐,命令返回后立刻看 messages 也是干净的)。
-                    _sync_memory(messages)
-                if cmd_result:
-                    # 用终端默认亮度,别加 dim —— dim 是留给背景信息的(Docker/VM 状态、
-                    # 工作区路径那些)。命令结果是用户主动敲的、正要读的内容,/help 一次
-                    # 列八条指令,暗色下几乎看不清。
-                    #
-                    # markup=False:指令的返回文本里**到处是方括号**,而且是当普通文字用的
-                    # (「t1 [running]」「/subtasks t1 enter」)。开着 markup 会把它们当样式
-                    # 标记:实测 `[running]` 被**静默吃掉**(列表里那个状态就这么没了,不报错),
-                    # `[...]` 里带斜杠的则直接抛 MarkupError。指令输出是我们自己拼的纯文本,
-                    # 从来没用过富文本标记,所以关掉它只有收益。
-                    console.print(cmd_result, markup=False)
-                if "session_switched" in cmd_ctx.events:
-                    # 切完会话,把新会话的历史按原样重放一遍 —— 只说一句"已切到 X",
-                    # 用户看不到里面聊过什么。和启动时的重放共用同一套渲染,长得一样。
-                    _replay_history(messages, source="刚切到的会话")
-                    # 换会话也可能换到另一份磁盘现状 —— 记忆那条同样对一次
-                    _sync_memory(messages)
-                    # 切过来的这段历史里已经通报过的,别再喊一遍(和启动时同一个理由:
-                    # delivered 只活在内存里,而任务属于某个会话,换个会话就该重新对一遍)
-                    loop.reconcile_announced(messages)
-                if "exit" in cmd_ctx.events:      # /exit、/quit —— 收尾动作由这层做
+            # 处理逻辑集中在 _handle_command —— L2 的输入循环也要用同一份。
+            handled, should_exit = _handle_command(text, messages)
+            if handled:
+                if should_exit:     # /exit、/quit —— 收尾动作由这层做
                     break
                 continue
 

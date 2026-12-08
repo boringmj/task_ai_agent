@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import io
+import threading
 from types import SimpleNamespace as NS
 
 import helpers
@@ -313,6 +314,24 @@ def test_without_an_index_a_plain_delta_continues_the_last_call(monkeypatch, spo
 
     assert len(calls) == 1
     assert calls[0]["function"]["arguments"] == '{"path":"a"}'
+
+
+def test_a_cancel_event_stops_the_stream(monkeypatch, spoken):
+    """L2:UI 线程置 Event 之后,下一帧到达时就不再往下画/往下调工具。"""
+    ev = threading.Event()
+
+    def frames():
+        yield _chunk(content="第一段")
+        ev.set()
+        yield _chunk(content="第二段")
+
+    fake = NS(chat=NS(completions=NS(create=lambda **kw: frames())))
+    monkeypatch.setattr(llm, "client", fake)
+    c = AgentCtx(role="main", console=Console(file=spoken, width=110),
+                 cancel_event=ev)
+    with use(c):
+        with pytest.raises(KeyboardInterrupt):
+            llm.stream_model([])
 
 
 def test_the_remarks_between_tool_calls_are_shown(monkeypatch, spoken):

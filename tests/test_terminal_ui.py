@@ -84,6 +84,49 @@ def test_tool_progress_marks_interrupt(monkeypatch):
     assert "中断" in console.file.getvalue()
 
 
+def test_tool_progress_uses_the_tui_status_line():
+    """固定输入行模式下不再开 Live,进度走底部状态栏;结束落一行结果。"""
+    buf = io.StringIO()
+    console = Console(file=buf, width=80)
+    ui.set_tui(True)
+    try:
+        with ui.tool_progress(console, "read_file", '{"path":"a"}') as progress:
+            assert "read_file" in ui.status_text()
+            progress.result = "ok"
+        assert ui.status_text() == ""
+    finally:
+        ui.set_tui(False)
+    assert "read_file" in buf.getvalue()
+
+
+def test_subagent_progress_does_not_touch_the_main_status():
+    """子 agent 的活不能刷主 agent 的状态栏 —— 它该进自己的缓冲区。"""
+    console = _plain()
+    ui.set_tui(True)
+    try:
+        c = ctx.AgentCtx(role="sub", task_id="t1", console=console)
+        with ctx.use(c):
+            with ui.tool_progress(console, "read_file", "{}") as progress:
+                assert ui.status_text() == ""
+                progress.result = "ok"
+        assert ui.status_text() == ""
+    finally:
+        ui.set_tui(False)
+
+
+def test_streaming_updates_the_tui_status_and_clears_it():
+    console = _plain()
+    ui.set_tui(True)
+    try:
+        md = ui.MarkdownStream(console)
+        md.feed("abc")
+        assert "3 字" in ui.status_text()
+        md.finish()
+        assert ui.status_text() == ""
+    finally:
+        ui.set_tui(False)
+
+
 # ============================== 正文流式 ==============================
 
 def test_markdown_stream_keeps_the_whole_text(monkeypatch):
