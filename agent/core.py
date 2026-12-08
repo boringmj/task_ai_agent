@@ -43,14 +43,34 @@ def _env_flag(name: str, default: str = "1") -> bool:
     return os.environ.get(name, default).strip().lower() not in _FALSE
 
 
+def _env_flag_or(name: str, default: bool) -> bool:
+    """没设这个变量就用 `default`;设了就按它的值来(允许单独覆盖档位)。"""
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() not in _FALSE
+
+
 # 前置思考:每条用户消息先做一轮理解、追问判断、回复形式选择,再作答。
 # 它是**拿 token 换回答质量**的开关 —— 默认开;设 PRETHINK=0 可关掉省成本。
 PRETHINK = _env_flag("PRETHINK")
-# 展示开关,只管屏幕上刷不刷全文,**不影响功能是否运行**:
-#   1(默认)= 前置思考整段打出来、模型思考逐字流式显示
-#   0      = 只留一行「* 前置思考中...」/「* 思考中...」,正文不刷屏
-PRETHINK_VERBOSE = _env_flag("PRETHINK_VERBOSE")
-REASONING_VERBOSE = _env_flag("REASONING_VERBOSE")
+# 展示档位,只管屏幕上刷多少,**不影响功能是否运行**。三档:
+#   quiet(默认)= 思考只留一行「* 思考中...」,前置思考只留一行,工具参数截短
+#   think      = 额外把模型思考逐字打出来
+#   full       = 再加上前置思考全文;工具参数只受终端宽度限制
+# 老的 PRETHINK_VERBOSE / REASONING_VERBOSE 仍然认;显式设了就盖过档位默认值
+# (不想动它们的老配置不会因为这次改默认值而变吵/变静)。
+_VERBOSE_LEVEL = os.environ.get("VERBOSE", "quiet").strip().lower()
+_LEVEL_DEFAULTS = {
+    "quiet": (False, False), "0": (False, False), "off": (False, False),
+    "安静": (False, False),
+    "think": (True, False), "1": (True, False), "思考": (True, False),
+    "full": (True, True), "2": (True, True), "全部": (True, True),
+    "verbose": (True, True),
+}
+_reason_default, _prethink_default = _LEVEL_DEFAULTS.get(_VERBOSE_LEVEL, (False, False))
+REASONING_VERBOSE = _env_flag_or("REASONING_VERBOSE", _reason_default)
+PRETHINK_VERBOSE = _env_flag_or("PRETHINK_VERBOSE", _prethink_default)
 # 会话标题:DeepSeek 官方在首轮回答时**顺带生成**,不额外计费,也不用多一次请求。
 # auto(默认)= 只有对话基址是官方时才开启;第三方网关未必认这个字段,别硬发。
 # 1 强制开、0 关。标题只在本会话首轮请求上要,拿到后不再要。

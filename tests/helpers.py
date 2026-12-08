@@ -49,6 +49,9 @@ os.environ["PRETHINK"] = "0"
 # 标题:测试默认关掉,免得每个走 stream_model 的用例都去要标题。
 # 要测标题的用例自己打开,并把 session 那几个函数换成假的。
 os.environ["CONVERSATION_TITLE"] = "0"
+# **测试默认关掉原地刷新。** 走真终端的用例会让 rich 的 Live 往 pytest 的终端写光标
+# 控制;而真要测这块的用例自己把 ui.LIVE_OUTPUT 打开,并用 force_terminal 的假终端。
+os.environ["LIVE_OUTPUT"] = "0"
 # 抓取默认走本地实现,别让单元测试真的打到官方接口(那是要花钱的)。
 # 搜索保留官方默认(要测默认值),但下面的 DEEPSEEK_API_KEY 是假值 —— 凡是走到
 # web_search 的用例必须自己替换 httpx 或 _search_deepseek,不允许真的发请求。

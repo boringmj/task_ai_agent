@@ -197,6 +197,13 @@ class AgentCtx:
     # 主终端是用户跟**主 agent** 对话的地方,子 agent 往那儿刷几百行,用户就看不见
     # 主 agent 在说什么了。
     console: object = None
+    # 最近一次**已经流式打到终端上**的正文。cli 渲染最终答复前对一眼:同一个字符串
+    # 就不再渲染第二遍(见 llm.stream_model / cli._render_reply)。空串 = 这次没有流式。
+    streamed_reply: str = ""
+    # 轮内取用户输入的回调(由 cli 注入,只有交互式主 agent 有)。每步开头调一次,
+    # 把用户趁模型/工具在跑时敲的话带进对话 —— 不注入的话这些字要等到整轮结束,
+    # 而用户会以为程序卡住了。没有这个回调 = 非交互环境,忽略。
+    input_poll: object = None
     # 挂起时的交接内容(见 tasks.py)。工具把它填上,循环看到就停下来。
     suspend: dict = field(default_factory=dict)
     # 半路插给这个 agent 的话(用户接管子 agent 时敲的,见 tasks.tell)。

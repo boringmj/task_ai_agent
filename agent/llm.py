@@ -4,7 +4,7 @@ import os
 
 from rich.markdown import Markdown
 
-from . import ctx, prompts
+from . import ctx, prompts, ui
 from .core import (
     CONVERSATION_TITLE,
     MODEL,
@@ -279,18 +279,22 @@ def stream_model(messages: list[dict]) -> tuple[str, list[dict], str]:
     - 思考文本会**随 assistant 消息回传**(见 run())。DeepSeek V4 规则:请求携带 tools 时,
       历史所有轮的 reasoning_content 必须完整回传,否则 API 返回 400;
       (旧模型如 deepseek-reasoner 规则相反、不该回传 —— 将来若换非 DeepSeek 提供方需注意区分。)
-    - 正文不做流式渲染(攒完整段后交给调用方 Markdown 渲染),只有思考是实时刷出的。
+    - 正文在真终端上**边到边流式渲染**(见 ui.MarkdownStream);管道/重定向/测试仍然
+      攒完整段再交给调用方渲染。真正留在 scrollback 里的永远是一次完整的 Markdown,
+      流式只是让人别盯着空屏等。
     - tool_calls 在流式下是分片到达的,按 index 合并 id / name / arguments。
     """
     content_parts: list[str] = []
     reason_parts: list[str] = []
     tool_slots: dict[int, dict] = {}   # index -> {"id","type","function":{"name","arguments"}}
     reasoning_open = False             # 思考区已开始且尚未闭合(还没换行)
+    console = ctx.out()
+    md = ui.MarkdownStream(console)
 
     def _close_reasoning() -> None:
         nonlocal reasoning_open
         if reasoning_open:
-            ctx.out().print()            # 思考结束,换行
+            console.print()              # 思考结束,换行
             reasoning_open = False
 
     want_title, title_sid = _title_request()
@@ -304,60 +308,71 @@ def stream_model(messages: list[dict]) -> tuple[str, list[dict], str]:
         # 第三方网关未必认这个字段,所以默认只在官方基址上开(auto)。
         request["extra_body"] = {"title": {"enabled": True}}
     stream = client.chat.completions.create(**request)
-    for chunk in stream:
-        _record_usage(getattr(chunk, "usage", None))
-        if want_title:
-            # 流式下标题在最后一个 chunk 的 delta.title;也兼容顶层的 title。
-            title = _chunk_title(chunk)
-            if not title and getattr(chunk, "choices", None):
-                title = _chunk_title(chunk.choices[0].delta)
-            if title:
-                from . import session
-                session.set_session_title(title_sid, title)
-                want_title = False
-        if not getattr(chunk, "choices", None):  # 纯用量帧等没有 choices 的 chunk
-            continue
-        delta = chunk.choices[0].delta
-        rc = _reasoning_of(delta)
-        if rc:
-            reason_parts.append(rc)
-            if not reasoning_open:
+    try:
+        for chunk in stream:
+            _record_usage(getattr(chunk, "usage", None))
+            if want_title:
+                # 流式下标题在最后一个 chunk 的 delta.title;也兼容顶层的 title。
+                title = _chunk_title(chunk)
+                if not title and getattr(chunk, "choices", None):
+                    title = _chunk_title(chunk.choices[0].delta)
+                if title:
+                    from . import session
+                    session.set_session_title(title_sid, title)
+                    want_title = False
+            if not getattr(chunk, "choices", None):  # 纯用量帧等没有 choices 的 chunk
+                continue
+            delta = chunk.choices[0].delta
+            rc = _reasoning_of(delta)
+            if rc:
+                reason_parts.append(rc)
+                if not reasoning_open:
+                    if REASONING_VERBOSE:
+                        console.print("* 思考", style="dim", markup=False)
+                    else:
+                        # 只留一行提示;不换行,由 _close_reasoning 在思考结束时收尾
+                        console.print("* 思考中...", style="dim", markup=False, end="")
+                    reasoning_open = True
                 if REASONING_VERBOSE:
-                    ctx.out().print("* 思考", style="dim", markup=False)
-                else:
-                    # 只留一行提示;不换行,由 _close_reasoning 在思考结束时收尾
-                    ctx.out().print("* 思考中...", style="dim", markup=False, end="")
-                reasoning_open = True
-            if REASONING_VERBOSE:
-                # 思考文本可能含 [ ] 之类的字符,关掉 markup/highlight,原样输出
-                ctx.out().print(rc, style="dim italic", end="", markup=False,
-                              highlight=False, soft_wrap=True)
-        if delta.content:
-            _close_reasoning()
-            content_parts.append(delta.content)
-        for tcd in (delta.tool_calls or []):
-            idx = tcd.index
-            if idx is None:
-                # 提供方没给 index 时不能一律并到 0 —— 那会把并行的多个工具调用
-                # 合成一个。改用"带 id 视为新的一次调用、否则续写最后一个"来定位。
+                    # 思考文本可能含 [ ] 之类的字符,关掉 markup/highlight,原样输出
+                    console.print(rc, style="dim italic", end="", markup=False,
+                                  highlight=False, soft_wrap=True)
+            if delta.content:
+                _close_reasoning()
+                content_parts.append(delta.content)
+                md.feed(delta.content)
+            for tcd in (delta.tool_calls or []):
+                idx = tcd.index
+                if idx is None:
+                    # 提供方没给 index 时不能一律并到 0 —— 那会把并行的多个工具调用
+                    # 合成一个。改用"带 id 视为新的一次调用、否则续写最后一个"来定位。
+                    if getattr(tcd, "id", None):
+                        idx = len(tool_slots)
+                    elif tool_slots:
+                        idx = max(tool_slots)
+                    else:
+                        idx = 0
+                slot = tool_slots.setdefault(
+                    idx, {"id": "", "type": "function", "function": {"name": "", "arguments": ""}}
+                )
                 if getattr(tcd, "id", None):
-                    idx = len(tool_slots)
-                elif tool_slots:
-                    idx = max(tool_slots)
-                else:
-                    idx = 0
-            slot = tool_slots.setdefault(
-                idx, {"id": "", "type": "function", "function": {"name": "", "arguments": ""}}
-            )
-            if getattr(tcd, "id", None):
-                slot["id"] = tcd.id
-            fn = getattr(tcd, "function", None)
-            if fn is not None:
-                if getattr(fn, "name", None):
-                    slot["function"]["name"] = fn.name
-                if getattr(fn, "arguments", None):
-                    slot["function"]["arguments"] += fn.arguments
+                    slot["id"] = tcd.id
+                fn = getattr(tcd, "function", None)
+                if fn is not None:
+                    if getattr(fn, "name", None):
+                        slot["function"]["name"] = fn.name
+                    if getattr(fn, "arguments", None):
+                        slot["function"]["arguments"] += fn.arguments
+    except BaseException:
+        # 中途被打断/网络断:把已经收到的正文留在屏幕上,再把中断原样交上去。
+        # 不这么做的话,用户看到的是 live 区消失、正文一个字都不剩。
+        try:
+            _close_reasoning()
+        finally:
+            md.abort()          # 换行失败也要收掉 Live(光标/重定向不能泄漏)
+        raise
     _close_reasoning()
+    md.finish()
 
     # 流正常跑完还没拿到标题,才算「这次要过了」:服务器没给(拒答/网关不认这个字段)
     # 就别每轮再等那 5 秒。中途抛异常则走不到这里,下一轮还能再要。
@@ -367,13 +382,18 @@ def stream_model(messages: list[dict]) -> tuple[str, list[dict], str]:
     tool_calls = [tool_slots[i] for i in sorted(tool_slots)]
     content = "".join(content_parts)
 
+    # **已经正式打过的正文要记下来**,cli 渲染最终答复时对一眼就不再打第二遍。
+    # 只在「真的打出去了」时记:流式失败(live 起不来)时仍是空串,由 cli 正常渲染。
+    ctx.current().streamed_reply = content if md.final_printed else ""
+
     # 这一轮**还要继续调工具**时,它说的那几句话也当场打出来 —— 通常是"我先看看这个文件"
     # 这类过程说明。原来这些话是隐形的:run() 只在最后一轮 return content,中间轮只把
     # content 存进 messages,而 cli 只渲染最终 reply —— 于是用户只能靠事后重放才看得到。
     # 既然就在上下文里,没道理不显示。(最后一轮不打,那个由 cli 用它自己的样式渲染。)
-    if tool_calls and content.strip():
-        ctx.out().print("AI >", style="bold green", markup=False)
-        ctx.out().print(Markdown(content.strip()))
+    # 流式已经打过的不再重复;非终端(管道/重定向/测试)照旧在这里一次性打出来。
+    if tool_calls and content.strip() and not md.final_printed:
+        console.print("AI >", style="bold green", markup=False)
+        console.print(Markdown(content.strip()))
 
     return content, tool_calls, "".join(reason_parts)
 

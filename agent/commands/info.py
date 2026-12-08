@@ -54,6 +54,75 @@ def cmd_help(ctx: Context) -> str:
     return "\n".join(lines)
 
 
+_VERBOSE_LEVELS = {
+    "quiet": ("安静", False, False, 160),
+    "think": ("思考", True, False, 160),
+    "full": ("全部", True, True, 0),
+}
+_VERBOSE_ALIASES = {
+    "quiet": "quiet", "安静": "quiet", "0": "quiet", "off": "quiet",
+    "think": "think", "思考": "think", "1": "think",
+    "full": "full", "全部": "full", "2": "full", "verbose": "full",
+}
+
+
+def _verbose_level() -> str:
+    """按当前的模块开关反推档位(用户可能直接用环境变量设过)。"""
+    from .. import llm, loop
+    if not getattr(llm, "REASONING_VERBOSE", False) and \
+            not getattr(loop, "PRETHINK_VERBOSE", False):
+        return "quiet"
+    if getattr(loop, "PRETHINK_VERBOSE", False):
+        return "full"
+    return "think"
+
+
+def _set_verbose_level(level: str) -> None:
+    """改档位。**要改所有读过这些常量的模块** —— 它们都是导入时抓到本模块属性里的,
+    只改 core 的那一份,屏幕上不会有任何变化。"""
+    from .. import cli, core, llm, loop, ui
+    _label, reasoning, prethink, limit = _VERBOSE_LEVELS[level]
+    core.REASONING_VERBOSE = reasoning
+    core.PRETHINK_VERBOSE = prethink
+    llm.REASONING_VERBOSE = reasoning
+    loop.PRETHINK_VERBOSE = prethink
+    cli.REASONING_VERBOSE = reasoning
+    cli.PRETHINK_VERBOSE = prethink
+    ui.TOOL_ARGS_LIMIT = limit
+
+
+@command(
+    "/verbose",
+    "控制终端刷多少:思考正文、前置思考、工具参数。默认「安静」;嫌刷屏或想看推理时调。",
+    usage="""
+/verbose             看当前档位。
+/verbose 安静        思考只留「* 思考中...」,前置思考只留一行,工具参数截到 160 字(默认)。
+/verbose 思考        额外把模型思考逐字打出来;前置思考仍只留一行。
+/verbose 全部        再加上前置思考全文;工具参数只受终端宽度限制。
+                    完整参数始终在 /ops 的账里,屏幕上只占一行。
+                    也能写 quiet / think / full 或 0 / 1 / 2。
+                    这只影响屏幕;前置思考本身还要 PRETHINK=1 才会运行。
+""",
+    hint="用户嫌屏幕上字太多、或在问「怎么看模型在想什么」时,可以建议他用这个。",
+)
+def cmd_verbose(ctx: Context) -> str:
+    want = (ctx.args or "").strip().lower()
+    if not want:
+        level = _verbose_level()
+        label = _VERBOSE_LEVELS[level][0]
+        return (f"当前:{label}\n"
+                "  安静 —— 思考/前置思考只留一行,工具参数截到 160 字(默认)\n"
+                "  思考 —— 额外逐字打出模型思考\n"
+                "  全部 —— 再加上前置思考全文;工具参数只受终端宽度限制\n"
+                "用法:/verbose 安静|思考|全部")
+    level = _VERBOSE_ALIASES.get(want)
+    if level is None:
+        return "不认识的档位。用法:/verbose 安静|思考|全部(或 quiet/think/full)。"
+    _set_verbose_level(level)
+    label = _VERBOSE_LEVELS[level][0]
+    return f"已切到「{label}」。只影响屏幕显示,不影响功能是否运行。"
+
+
 @command(
     "/exit",
     "退出程序。",

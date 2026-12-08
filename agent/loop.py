@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from . import ctx, prompts, snapshot
+from . import ctx, prompts, snapshot, ui
 from .core import (
     AUTO_COMPACT_RATIO,
     MAX_STEPS,
@@ -168,6 +168,43 @@ def _take_pending(messages: list[dict]) -> None:
         _persist(messages[-1])
 
 
+def _take_input(messages: list[dict]) -> None:
+    """把用户趁这一轮在跑时敲下的行接进对话(只在**安全点**调,见下面的循环)。
+
+    和 `_take_pending` 是同一个道理:不能在工具配对中间插 user 消息,否则下一次请求
+    直接 400。这里调用的位置在每一步开头 —— 上一步的 tool 结果已经全部写完,末尾
+    不存在半截配对。
+
+    只做**主 agent**:子 agent 的输入来自主 agent 的 `tasks.tell`,不走这条。
+    """
+    c = ctx.current()
+    if c.is_sub:
+        return
+    # 接管着某个子 agent 时,**用户打的字是说给它的**,不是给主 agent 的。那些行要由
+    # 输入循环交给 `tasks.tell`;这里半路截走会悄悄送去另一个对话。留在队列里,
+    # 等这轮结束、提示符回来再处理。
+    try:
+        from . import tasks
+        if tasks.attached():
+            return
+    except Exception:  # noqa: BLE001 - 判断失败就保守地不截
+        return
+    poll = getattr(c, "input_poll", None)
+    if poll is None:
+        return                  # 非交互环境(管道/重定向/测试)
+    try:
+        lines = poll()
+    except Exception:  # noqa: BLE001 - 取输入失败不该打断这一轮
+        return
+    for text in lines:
+        messages.append({"role": "user", "content": text})
+        _persist(messages[-1])
+        try:
+            ctx.out().print("(已收到输入,下一步一起处理)", style="dim", markup=False)
+        except Exception:  # noqa: BLE001
+            pass
+
+
 def reconcile_announced(messages: list[dict]) -> None:
     """重算"哪些通报**已经在这个对话里**了":在的算已通报,不在的重新报一次。
 
@@ -279,6 +316,7 @@ def _run_turn(user_input: str | None, messages: list[dict], max_steps: int | Non
     ctx.current().pending_images.clear()  # 避免上一轮的图带到下一轮
     ctx.current().file_ops_this_turn = False  # 快照门控的轮次起点(见 snapshot.end_of_turn)
     ctx.current().snapshot_before_taken = False  # 本轮还没拍轮前基线(见 snapshot.pre_turn)
+    ctx.current().streamed_reply = ""       # 上一轮流式打过的正文,别让这一轮误判成"已打过"
     begin_turn()           # 记下用量起点 —— 一轮里每调一次工具就多发一次请求,
                            # 结尾那行统计要把这一轮的全部算进来,不能只看最后一次
 
@@ -328,6 +366,7 @@ def _run_turn(user_input: str | None, messages: list[dict], max_steps: int | Non
         # 会让历史非法)。子 agent 干完了就在这儿被吸收进对话,**不用等用户再说话**。
         _inject_notices(messages)
         _take_pending(messages)
+        _take_input(messages)
 
         # 上下文快满了就先压缩(工具调用过程中也照做),免得下一次请求超限;每轮最多压一次
         if not auto_compressed and context_ratio() >= AUTO_COMPACT_RATIO:
@@ -366,22 +405,16 @@ def _run_turn(user_input: str | None, messages: list[dict], max_steps: int | Non
         for call in tool_calls:
             fname = call["function"]["name"]
             fargs = call["function"]["arguments"]
-            # markup=False:工具参数里的 [ ] 不该被 rich 当成样式标记解析
-            # 打印只是一行提示,渲染失败(如老终端编码不支持某个字符)不该中断整个回合,
-            # 更不能让这一步之后的历史缺 tool 结果 —— 那会直接让下一次请求 400。
-            try:
-                ctx.out().print(
-                    f"• {fname}({fargs})",
-                    style="dim",
-                    markup=False,
-                    highlight=False,
-                )
-            except Exception:  # noqa: BLE001
-                pass
-            # 长任务(容器命令)放工作线程执行,主线程轮询等 —— 否则等待期间
-            # 主线程卡在 C 调用里,Ctrl+C 出不来(见 dispatch_interruptibly)。
-            result = (dispatch_interruptibly(fname, fargs) if is_long_running(fname)
-                      else dispatch(fname, fargs))
+            # 一行进度:跑的时候原地刷新耗时,跑完收成一句摘要(见 agent/ui.py)。
+            # 参数**在屏幕上**截短、且只留一行;完整参数进 /ops 的账,需要时去翻。
+            # 渲染失败(老终端编码不支持某个字符)不该中断整个回合,更不能让这一步
+            # 之后的历史缺 tool 结果 —— 那会直接让下一次请求 400。
+            with ui.tool_progress(ctx.out(), fname, fargs) as progress:
+                # 长任务(容器命令)放工作线程执行,主线程轮询等 —— 否则等待期间
+                # 主线程卡在 C 调用里,Ctrl+C 出不来(见 dispatch_interruptibly)。
+                result = (dispatch_interruptibly(fname, fargs) if is_long_running(fname)
+                          else dispatch(fname, fargs))
+                progress.result = result
             messages.append(
                 {
                     "role": "tool",

@@ -50,19 +50,7 @@ from .tools.memory import memory_text
 from .tools.trash import purge_trash
 from .tools.vm import (VM_AUTOSTART, vm_autostart_note, vm_kickoff, vm_state_get,
                        session_reset_hint, vm_status)
-
-
-def _clip(text: str, limit: int) -> tuple[str, int]:
-    """把一段文本压成单行并截断,返回 (要显示的文本, 被藏起来的字数)。
-
-    把"藏了多少"单独返回而不是拼进文本里 —— 调用方要把它放在合适的位置
-    (比如工具参数那行要塞在右括号**外面**,不然会变成 `…未显示))`)。
-    截断时务必把这个数报出去:光留一个省略号,读的人会以为原文就到这儿。
-    """
-    one = " ".join(text.split())
-    if limit <= 0 or len(one) <= limit:
-        return one, 0
-    return one[:limit] + "…", len(one) - limit
+from .ui import clip as _clip
 
 
 def _replay_history(history: list[dict], source: str = "上次会话") -> None:
@@ -144,10 +132,19 @@ def _replay_history(history: list[dict], source: str = "上次会话") -> None:
 
 
 def _render_reply(reply: str) -> None:
-    """把模型这一轮的答复渲染出来(用户发起的轮次和被子 agent 叫醒的轮次共用)。"""
-    console.print("AI >", style="bold green")
-    # Markdown 要拿到完整文本才能正确解析,所以是等模型说完再一次性渲染
-    console.print(Markdown(reply) if reply.strip() else "(模型没有返回内容)")
+    """把模型这一轮的答复渲染出来(用户发起的轮次和被子 agent 叫醒的轮次共用)。
+
+    **已经流式打过的正文不再打第二遍。** 真终端上 `stream_model` 会边收边画,结束时
+    把完整 Markdown 落在屏幕上;这里只补用量行。判据是**内容相同**,不是「这轮流式过」——
+    中途出错时 `run()` 返回的是错误串,和流过的正文不一样,照样要正常渲染。
+    """
+    me = ctx.current()
+    already = getattr(me, "streamed_reply", "")
+    me.streamed_reply = ""
+    if not (reply.strip() and already == reply):
+        console.print("AI >", style="bold green")
+        # Markdown 要拿到完整文本才能正确解析,所以是等模型说完再一次性渲染
+        console.print(Markdown(reply) if reply.strip() else "(模型没有返回内容)")
     line = usage_line()
     if line:
         console.print(line, style="dim")
@@ -230,6 +227,9 @@ class _Idle:
 
 _IDLE = _Idle()
 _INPUT: "queue.Queue" = queue.Queue()
+# 轮内收到、但**不是给模型**的行(终端指令 / exit / quit)。它们不能在这一轮里执行
+# (命令会改对话、会话、模式),先存起来,等这轮结束、回到输入循环时原样交回去。
+_STASHED: list[str] = []
 
 
 def _reopen_console_stdin() -> bool:
@@ -299,6 +299,34 @@ def _take_line(timeout: float):
         return _INPUT.get(timeout=timeout)
     except queue.Empty:
         return _IDLE
+
+
+def _poll_input(limit: int = 4) -> list[str]:
+    """轮内取用户已经敲下的行(不阻塞)。
+
+    **为什么要有这个**:一轮可能跑几分钟(模型 + 长工具),而输入读线程一直在收行。
+    不在这里取走的话,用户趁这会儿打的字要等到整轮结束才被看见 —— 表现就是"程序
+    卡住了,我说什么都没用"。取到的行由 loop 在下一个安全点追加进对话。
+
+    终端指令不能塞给模型:它们要改对话/会话/模式,只能在输入循环里执行。所以这类行
+    放进 `_STASHED`,等这一轮结束再按原样交给 `_read_multiline`。
+    """
+    out: list[str] = []
+    while len(out) < limit:
+        item = _take_line(0)
+        if item is _IDLE:
+            break
+        if item is None:          # 真正的 EOF:放回去,别在这一层吞掉退出信号
+            _INPUT.put(None)
+            break
+        text = item.rstrip("\r\n")
+        if not text.strip():
+            continue
+        if text.lstrip().startswith("/") or text.strip().lower() in _EXIT_WORDS:
+            _STASHED.append(text)
+            continue
+        out.append(text)
+    return out
 
 
 # manual 模式下确认宿主机命令的超时:到点按拒绝。**不能无限等** —— 那会把一轮对话
@@ -388,7 +416,9 @@ def _read_multiline(prompt: str = "你 > "):
                 console.print(prompt, style="bold cyan", end="", markup=False)
                 need_prompt = False
 
-            line = _take_line(_IDLE_POLL)
+            # 轮内收下、但不该交给模型的行(指令 / exit)在这里原样交回去 ——
+            # 它们的顺序就是用户敲下的顺序,和普通输入走同一套处理。
+            line = _STASHED.pop(0) if _STASHED else _take_line(_IDLE_POLL)
             if line is _IDLE:
                 # 等输入的时候定期醒一次,有子 agent 的事就让它插进来。
                 #
@@ -709,6 +739,10 @@ def _session_loop() -> None:
     from .hostguard import envelope as host_envelope
     ctx.current().host_envelope = host_envelope.from_env()
     ctx.current().confirm = _confirm_host_shell
+    # 轮内也能直接打字:只有真终端才开。管道/重定向时每一行本来就算是下一轮输入,
+    # 中途抽走会打乱脚本的预期(它们要的是"一行一轮")。
+    if sys.stdin.isatty():
+        ctx.current().input_poll = _poll_input
     # **读线程要等启动完再起**(见下面主循环前的那一处)。这里先不碰它。
     #
     # 原来是在这儿起的,结果实测出一个很难查的问题:启动期(导入/恢复会话/Docker 探活,
@@ -757,8 +791,8 @@ def _session_loop() -> None:
             console.print(f"VM:{vm_autostart_note()}", style="dim")
     except Exception as exc:  # noqa: BLE001
         console.print(f"VM:启动失败(不影响 agent)—— {exc}", style="yellow")
-    console.print("多行输入用空行提交;Ctrl+C 只打断当前操作,"
-                  "不会退出程序(退出用 /exit)。", style="dim")
+    console.print("多行输入用空行提交;跑的时候也可以直接打字,消息会在下一步送达;"
+                  "Ctrl+C 只打断当前操作,不会退出程序(退出用 /exit)。", style="dim")
     console.print("指令:" + "、".join(n for n, *_ in all_commands())
                   + f"(/help 有说明);上下文到 {AUTO_COMPACT_RATIO:.0%} 自动压缩。",
                   style="dim")
