@@ -201,9 +201,13 @@ def _git_clone(repo: Path, *args: str) -> str:
     #   2. 同一时刻只能有一个 git 在同一个仓库里干活(`index.lock`),几个子 agent
     #      并排提交是互相锁死。提交这种"给整批改动定一个点"的动作,本来就该由
     #      协调者做。
-    description="执行 git 子命令。默认(不给 repo)操作工作区根仓库,管 workspace 内容自己的版本。"
+    description="执行 git 子命令(参数写在子命令后面,如 'add .';不要以 -c 之类的全局选项开头)。"
+                "默认(不给 repo)操作工作区根仓库,管 workspace 内容自己的版本。"
                 "clone 外部仓库时用 'clone <url> <目标目录>',目标可以是工作区里任意子目录"
                 "(不给就按仓库名落在工作区根);克隆出来的仓库独立于根仓库。"
+                "clone 要带配置(如代理)时写在克隆子命令后面:'clone -c http.proxy=<地址> "
+                "<url> <目标目录>' —— 那是 clone 自己的 -c;写在 git 前面的全局 -c 本工具不识别。"
+                "网络代理也可以设 HTTPS_PROXY / HTTP_PROXY 环境变量(.env 里即可,git 会继承)。"
                 "操作工作区里的其他仓库时,把 repo 设成那个仓库的根目录(如 'clones/xxx' 或 'myrepo')。"
                 f"可直接执行的安全指令(都在白名单里,不用 confirm):{_GIT_SAFE_TEXT}。"
                 f"需要 confirm=true 的(会改动历史或连远程):{_GIT_RISKY_TEXT};"
@@ -264,6 +268,18 @@ def git(command: str, confirm: bool = False, repo: str = ".") -> str:
     if not parts:
         raise ValueError("git 命令不能为空")
     sub = parts[0]
+
+    if sub.startswith("-"):
+        # 全局选项写在子命令前面(`git -c … clone …`)。本工具按第一个词认指令,所以
+        # 这种写法会被当成未知指令 —— **不是不能用 -c,是位置不对**:clone 的
+        # `-c/--config` 要写在 clone 后面;其他命令用环境变量走代理。
+        # 这条单独报,免得模型把「全局 -c 不认」推广成「-c 不能用」。
+        raise PermissionError(
+            "本工具按第一个词认指令,写在 git 前面的全局选项(如 `-c …`)识别不了。"
+            "要带配置/代理:clone 请写在子命令后面 —— "
+            "`clone -c http.proxy=http://127.0.0.1:1080 <url> <目标目录>`;"
+            "其他命令可以在 .env 里设 HTTPS_PROXY / HTTP_PROXY(git 会继承该环境)。"
+        )
 
     if sub in GIT_FORBIDDEN:
         raise PermissionError(

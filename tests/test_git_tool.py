@@ -69,6 +69,41 @@ def test_an_unknown_command_error_lists_both_whitelists(monkeypatch):
     assert "clone" in message
 
 
+def test_a_leading_global_option_says_where_it_belongs(monkeypatch):
+    """`-c` 写在子命令前面:报错要讲清位置,别让模型推广成「-c 不能用」。
+
+    白名单按第一个词认指令,`git -c … clone …` 必然撞墙;但 clone 自己的
+    `-c/--config` 写在 clone 后面是允许的 —— 两件事得说明白。
+    """
+    monkeypatch.setattr(gt, "_git_ensure_repo", lambda: None)
+
+    with pytest.raises(PermissionError) as exc:
+        gt.git("-c http.proxy=http://127.0.0.1:1080 status")
+
+    message = str(exc.value)
+    assert "clone -c" in message, "得给出能用的写法"
+    assert "HTTPS_PROXY" in message, "环境变量这条路也要说"
+
+
+def test_clone_accepts_config_before_the_url(monkeypatch):
+    """`clone -c http.proxy=… <url> <目标>`:配置值不能被当成 URL。"""
+    monkeypatch.setattr(gt, "_git_ensure_repo", lambda: None)
+    monkeypatch.setattr(gt, "_assert_public_url", lambda url: None)
+    calls: list[tuple] = []
+    monkeypatch.setattr(
+        gt, "_git_run_in",
+        lambda repo, *args: calls.append((repo, args)) or SimpleNamespace(
+            returncode=0, stdout="", stderr=""))
+
+    gt.git("clone -c http.proxy=http://127.0.0.1:1080 "
+           "https://example.com/team/proj.git vendor/proj")
+
+    args = calls[0][1]
+    assert "http.proxy=http://127.0.0.1:1080" in args
+    assert "https://example.com/team/proj.git" in args
+    assert str(WS / "vendor" / "proj") in args, "目标目录该原样交给 git"
+
+
 def test_clone_can_land_anywhere_in_the_workspace(monkeypatch):
     """clones/ 只是惯例,不是强制位置 —— 用户可能自己要用那个目录。"""
     monkeypatch.setattr(gt, "_git_ensure_repo", lambda: None)
