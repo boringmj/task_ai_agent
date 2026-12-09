@@ -7,7 +7,8 @@
                                    改文件的规矩、安全边界;都跟"你是谁"无关)
     prompts/subagent.md            子 agent 的系统提示词(**所有子 agent 逐字相同**那条)
     prompts/subagent_scratch.md    子 agent 的临时区路径(每个任务不同,单独成一条)
-    prompts/memory_injection.md    长期记忆注入时的包装
+    prompts/memory_injection.md    长期记忆冻结进历史时的包装
+    prompts/memory_update.md       记忆变更后追加的全量通知(「以此为准」)
     prompts/commands_list.md       终端指令清单的外壳(里面嵌 {commands})
     prompts/resume_notice.md       会话恢复时追加的提示
     prompts/switch_notice.md       切换会话时追加的提示

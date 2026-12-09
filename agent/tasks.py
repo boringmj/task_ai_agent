@@ -441,7 +441,7 @@ def _build_messages(t: Task) -> list[dict]:
     `test_two_subagents_get_the_same_system_prompt` 钉着。
     """
     from . import skills
-    from .tools.memory import memory_text
+    from .memory_history import memory_content   # 剥掉文件自带标题,免得注入两条一样的
     shared = prompts.load("subagent", max_steps=SUB_MAX_STEPS)
     own = prompts.load(
         "subagent_scratch",
@@ -463,7 +463,7 @@ def _build_messages(t: Task) -> list[dict]:
         {"role": "system", "content": skills.prompt_section(role="sub")},
         {"role": "system", "content": own},
     ]
-    memory = memory_text().strip()
+    memory = memory_content()
     if memory:
         msgs.append({"role": "system",
                      "content": prompts.load("memory_injection", memory=memory)})

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from . import compaction, ctx, prompts, snapshot, ui
+from . import compaction, ctx, memory_history, prompts, session, snapshot, ui
 from .core import (
     AUTO_COMPACT_RATIO,
     MAX_CONTEXT_TOKENS,
@@ -43,7 +43,7 @@ def compact(messages: list[dict], keep_recent: int = 0) -> str:
     """
     head_start = 0
     while head_start < len(messages) and messages[head_start].get("role") == "system":
-        head_start += 1                      # 开头的 system prompt 与长期记忆始终保留
+        head_start += 1                      # 开头的 system prompt 始终保留(长期记忆在对话里,见下)
     cut = len(messages)
     if keep_recent > 0:
         cut = max(head_start, len(messages) - keep_recent)
@@ -120,12 +120,24 @@ def compact(messages: list[dict], keep_recent: int = 0) -> str:
         else:
             return f"压缩失败:{error}。历史没有改动,可以稍后重试。"
 
+    # **压缩会把历史里那份冻结的长期记忆摘要掉。** 正好在那一刻把当前记忆补回去 ——
+    # 这时前缀本来就已经被压缩打断了,补进去不额外付出缓存代价。子 agent 不掺和:
+    # 它的记忆在自己的系统前缀里,不在会话历史里。
+    removed_memory = (not ctx.current().is_sub
+                      and memory_history.has_memory_message(head))
+    memory_msg = memory_history.update_message() if removed_memory else None
+    if removed_memory:
+        memory_history.mark_seen(session.current_session_id())
+
     # 以 user 身份进对话,但**打上系统前缀** —— 否则重放时屏幕上会冒出一行
     # "你 > (以上对话已压缩…",像是用户自己说了这句话(见 session.SYSTEM_TAG)。
-    messages[head_start:] = [{
+    replacement = [{
         "role": "user",
         "content": session_tag() + " " + prompts.load("compact_summary", summary=summary),
-    }] + tail
+    }]
+    if memory_msg is not None:
+        replacement.append(memory_msg)
+    messages[head_start:] = replacement + tail
     note = f"已压缩上下文: {len(head)} 条消息 → 1 条摘要({len(summary)} 字)"
     if shrunk:
         note += ";摘要前已裁掉旧工具输出或超长消息"

@@ -32,6 +32,7 @@ from .commands import all_commands, dispatch as dispatch_command
 from .commands import system_message as commands_system_message
 from . import skills
 from . import ctx
+from . import memory_history
 from . import session
 from . import tasks
 from .llm import usage_line
@@ -46,7 +47,6 @@ from .session import (
     touch_session,
 )
 from .tools.container import docker_cleanup_stale, docker_health
-from .tools.memory import memory_text
 from .tools.trash import purge_trash
 from .tools.vm import (VM_AUTOSTART, vm_autostart_note, vm_kickoff, vm_state_get,
                        session_reset_hint, vm_status)
@@ -94,7 +94,12 @@ def _replay_history(history: list[dict], source: str = "上次会话") -> None:
             if session.is_system_message(m):
                 body = text[len(session.SYSTEM_TAG):].strip()
                 console.print("系统 > ", style="bold magenta", end="")
-                if not PRETHINK_VERBOSE and body.startswith("# 前置思考结果"):
+                # 记忆可能很长(几十行),重放时整段倒出来只是刷屏。
+                if memory_history.is_update_message(m):
+                    console.print("(长期记忆已更新)", style="dim", markup=False)
+                elif memory_history.is_memory_message(m):
+                    console.print("(长期记忆)", style="dim", markup=False)
+                elif not PRETHINK_VERBOSE and body.startswith("# 前置思考结果"):
                     # 折叠模式下实时就不刷全文,重放时也别把它倒回来。
                     console.print("(前置思考)", style="dim", markup=False)
                 else:
@@ -593,8 +598,12 @@ def _system_messages() -> list[dict]:
     不会有任何报错,只会让主 agent 看着少了点什么却说不出来。子 agent 那边对应的是
     `tasks._build_messages`。
 
-    **顺序按"多久变一次"排**:角色提示词和工具指南几乎不变,长期记忆和技能清单会变 ——
+    **顺序按"多久变一次"排**:角色提示词和工具指南几乎不变,技能清单会变 ——
     越稳的越靠前,变了的那部分才不会把前面的前缀缓存一起打掉。
+
+    **长期记忆不在这里。** 它是会变的东西,放进系统前缀的话,每改一次记忆,后面
+    整段对话都要重算。现在它作为对话的第一条 user 消息冻结,变更只追加通知
+    (见 memory_history)。
     """
     messages = [
         # **前两条是主/子逐字相同的共用块 —— 顺序不能动。**
@@ -614,14 +623,6 @@ def _system_messages() -> list[dict]:
         # 合理分配任务),子 agent 只看得见它能加载的
         {"role": "system", "content": skills.prompt_section(role="main")},
     ]
-    # **长期记忆放最后** —— 它是这几条里唯一会变的(主 agent 随时可能记一条)。
-    # 缓存是前缀:它一变,只有排在它后面的东西要重算;排在前面就会连角色块、
-    # 指令清单、技能清单一起打掉。
-    memory = memory_text().strip()
-    if memory:
-        messages.append(
-            {"role": "system", "content": prompts.load("memory_injection", memory=memory)}
-        )
     # **宿主机授权放在最后** —— 它最容易变(用户随时 /hostshell),放前面会把
     # 前面的前缀缓存一起打掉。关闭时不加这一条,省 token。
     from .hostguard import envelope as host_envelope
@@ -629,47 +630,6 @@ def _system_messages() -> list[dict]:
     if section:
         messages.append({"role": "system", "content": section})
     return messages
-
-
-# 长期记忆那条 system 消息的标题(来自 prompts/memory_injection.md)。
-# 用它认出"记忆是哪一条",好在每轮开始前刷新。
-_MEMORY_HEADING = "# 长期记忆"
-
-
-def _memory_message() -> dict | None:
-    """按磁盘上的记忆现场渲染一条 system 消息;没有记忆就返回 None。"""
-    memory = memory_text().strip()
-    if not memory:
-        return None
-    return {"role": "system", "content": prompts.load("memory_injection", memory=memory)}
-
-
-def _sync_memory(messages: list[dict]) -> None:
-    """把长期记忆那条 system 消息同步成磁盘上的最新内容(原地改)。
-
-    **为什么每轮都要对一次**:记忆是唯一会在会话中途被用户手工改动的"说明书" ——
-    提示词和技能清单都在项目根里,agent 碰不到;而 `.agent/memory.md` 用户随时会去清。
-    `_system_messages()` 只在启动时调一次,`/new` 又只清对话、保留开头的 system,
-    于是清掉记忆之后,模型下一句仍然看得见启动时那份旧快照(实测踩到)。
-    每轮开跑前对一遍:改过就换、清空就删、新写就补。
-
-    只动这一条,其余 system 一个字不碰;内容没变时连对象都不换 ——
-    前缀缓存按内容算,不受影响。
-    """
-    kept = 0
-    while kept < len(messages) and messages[kept].get("role") == "system":
-        kept += 1
-    fresh = _memory_message()
-    for i in range(kept):
-        content = messages[i].get("content")
-        if isinstance(content, str) and content.startswith(_MEMORY_HEADING):
-            if fresh is None:
-                del messages[i]
-            elif content != fresh["content"]:
-                messages[i] = fresh
-            return
-    if fresh is not None:
-        messages.insert(kept, fresh)
 
 
 def _abort_turn(messages: list[dict],
@@ -707,8 +667,9 @@ def _run_turn(messages: list[dict], text: str | None) -> None:
     两条路走同一个函数,就不会再出现"一条保护了、另一条忘了"。
     """
     # 记忆可能刚被用户手工改过(清空/重写)—— 每轮开跑前先对齐磁盘。
+    # **只追加通知,不改历史里那份旧的**(它是缓存前缀,见 memory_history)。
     # 放在这里而不是 loop 里:主 agent 的两条入口(用户输入、后台叫醒)都经过它。
-    _sync_memory(messages)
+    memory_history.sync(messages, session.current_session_id())
     try:
         reply = run(text, messages)
     except KeyboardInterrupt:
@@ -766,19 +727,28 @@ def _bootstrap_session() -> tuple[list[dict], str]:
     claim_owner(session_id)          # 立刻登记占用,让别人知道这个会话正在被用
     session_note = session_note_text()
     history, resume_note = load_session(session_id)
+    # **记忆不算「聊过天」。** `/new` 之后的会话文件里只剩一条冻结记忆;把它当历史的话,
+    # 下次启动会显示「已恢复 1 条消息」、给模型发恢复提示,还重放一条空对话。
+    dialogue = [m for m in history if not memory_history.is_any_memory(m)]
+    if history and not dialogue:
+        resume_note = "无历史对话"
     messages.extend(history)
+    # **长期记忆在对话里的位置,在这一刻定下来。**
+    # 新会话:把它冻结成对话的第一条 user 消息(之后永不改动);
+    # 老会话:没有就追加一份,有就比对哈希,变了再追加一条「以此为准」的通知。
+    memory_history.ensure(messages, session_id)
     # 恢复会话时把最近的**真实用户消息**补进审查器的任务范围。不补的话,重启后
     # 用户还没开口、agent 先要跑宿主命令时,审查器会因为没有任务上下文而拒绝
     # (fail-closed 是对的,但这里明明有现成的上下文)。系统插进对话的摘要/通报不算。
     raw_user = [
-        m.get("content") for m in history
+        m.get("content") for m in dialogue
         if m.get("role") == "user" and isinstance(m.get("content"), str)
         and not session.is_system_message(m)
     ]
     ctx.current().user_turns = raw_user[-5:]
-    if history:
+    if dialogue:
         # 接回历史后追加一条提示(追加在末尾以保住前缀缓存,详见 _restore_notice)
-        messages.append(_restore_notice(len(history)))
+        messages.append(_restore_notice(len(dialogue)))
     atexit.register(_on_exit)
     _cleanup_trash_on_start()
     # 预处理 Docker 健康状态(非阻断):可用则做残留清理,不可用仅警告,agent 照常启动
@@ -821,7 +791,7 @@ def _bootstrap_session() -> tuple[list[dict], str]:
     # 不重算的话,用户昨天已经看过、也早就处理过的那些报告会再喊一遍(用户的原话:
     # 已经消费过的消息不要反复吵闹)。历史就在手边,翻得到就不用再喊。
     loop.reconcile_announced(messages)
-    _replay_history(history)   # 把上次对话按原样重放一遍，接着聊
+    _replay_history(dialogue)  # 把上次对话按原样重放一遍，接着聊(记忆不算对话)
     console.print()
     return messages, session_id
 
@@ -844,10 +814,8 @@ def _handle_command(text: str, messages: list[dict]) -> tuple[bool, bool]:
     # 同时认识"会话"和"VM"两边;命令层只声明事实,不去 import VM 模块。
     if "session_reset" in cmd_ctx.events:
         cmd_result += session_reset_hint()
-        # `/new` 只清对话、保留开头的 system 消息 —— 记忆那条要当场按磁盘
-        # 重读一次,否则用户刚清空的记忆还留在快照里(下一轮 `_run_turn`
-        # 也会兜底,但这里先对齐,命令返回后立刻看 messages 也是干净的)。
-        _sync_memory(messages)
+        # `/new` 把对话清空了 —— 新对话要重新冻结当前记忆(它就是新对话的第一条)。
+        memory_history.freeze(messages, current_session_id())
     if cmd_result:
         # 用终端默认亮度,别加 dim —— dim 是留给背景信息的(Docker/VM 状态、
         # 工作区路径那些)。命令结果是用户主动敲的、正要读的内容,/help 一次
@@ -863,8 +831,8 @@ def _handle_command(text: str, messages: list[dict]) -> tuple[bool, bool]:
         # 切完会话,把新会话的历史按原样重放一遍 —— 只说一句"已切到 X",
         # 用户看不到里面聊过什么。和启动时的重放共用同一套渲染,长得一样。
         _replay_history(messages, source="刚切到的会话")
-        # 换会话也可能换到另一份磁盘现状 —— 记忆那条同样对一次
-        _sync_memory(messages)
+        # 换过去的是**那个会话自己的历史**:它可能已经有冻结的记忆,也可能没有。
+        memory_history.ensure(messages, current_session_id())
         # 切过来的这段历史里已经通报过的,别再喊一遍(和启动时同一个理由:
         # delivered 只活在内存里,而任务属于某个会话,换个会话就该重新对一遍)
         loop.reconcile_announced(messages)

@@ -7,6 +7,7 @@
       index.json            索引:哪个工作区有哪些会话、最后跑的是哪个
       <随机 id>/
         messages.jsonl      对话历史,一行一条消息(第一行是元信息)
+        memory_seen.sha     上次冻结/通知时的记忆哈希(见 memory_history)
         owner.json          占用者(现在只用来提醒冲突,将来可升级成锁)
         work-<id>.qcow2     该会话专属的虚拟机磁盘(装过的软件、写过的文件都在这)
         qemu-<id>.log       QEMU 的输出,排查启动失败用
@@ -52,7 +53,7 @@ _resolve_note = ""                       # 它是怎么定下来的(见 _resolve
 def _persistable(messages: list[dict]) -> list[dict]:
     """落盘前过滤掉**开头连续的** system 消息。
 
-    开头那几条(系统提示词、长期记忆、指令清单)每次启动都重新生成,存下来既是
+    开头那几条(系统提示词、指令清单)每次启动都重新生成,存下来既是
     浪费(约 11KB)又会让过期版本一直跟着会话跑。**但中段的 system 消息要留下** ——
     那不是每次重生的模板,而是程序在某个时刻插进对话的真实内容(例如"本次会话
     是恢复的"这条提示)。这也和 load_session 只剥离开头 system 的做法对称。
@@ -368,8 +369,10 @@ def _valid_prefix(messages: list[dict]) -> list[dict]:
 def load_session(sid: str) -> tuple[list[dict], str]:
     """读回上次的对话。返回 (消息列表, 说明)。
 
-    开头的 system 消息**不返回** —— 系统提示词和长期记忆每次启动都重新生成,
+    开头的 system 消息**不返回** —— 系统提示词每次启动都重新生成,
     沿用旧的那份等于把过期提示词冻在会话里。调用方自己补上最新的。
+    长期记忆不在这里:它是历史里的一条 user 消息(带 `[系统]` 标记),原样读回,
+    由 memory_history 负责判断要不要追加更新通知。
     """
     path = session_file(sid)
     if not path.exists():

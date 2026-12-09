@@ -230,7 +230,12 @@ def _prethink_transcript(messages: list[dict]) -> str:
     等于让前置思考也付一次全价上下文。它只需要理解「刚才在聊什么」,所以只取最近的
     用户/助手消息,并逐条截断。
     """
-    recent = [m for m in messages if m.get("role") in ("user", "assistant")]
+    from . import session as _session
+    # 程序插进对话的消息(长期记忆、压缩摘要、子 agent 通报)不是用户说的话 ——
+    # 不排除的话,前置思考会把整段记忆当成"用户刚说的"来理解当前请求。
+    recent = [m for m in messages
+              if m.get("role") in ("user", "assistant")
+              and not _session.is_system_message(m)]
     if PRETHINK_CONTEXT_MESSAGES > 0:
         recent = recent[-PRETHINK_CONTEXT_MESSAGES:]
     lines = []

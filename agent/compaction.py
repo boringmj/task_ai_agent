@@ -10,6 +10,8 @@ from __future__ import annotations
 import json
 import os
 
+from . import session as _session
+
 # 摘要输出上限;和预留一起从窗口里扣掉,剩下的才是能喂给摘要器的历史。
 COMPACT_MAX_TOKENS = int(os.environ.get("COMPACT_MAX_TOKENS", "2000"))
 # 预留:摘要输出 + 一点余量。工具 schema 不在这里 —— 它只在真的带 tools 时才扣,
@@ -200,6 +202,9 @@ def digest(messages: list[dict], limit_chars: int = 8000) -> str:
     lines: list[str] = []
     for m in messages:
         role = m.get("role")
+        # 程序插进对话的记忆/通报不是用户说的话,别在摘要里标成「用户:」。
+        if _session.is_system_message(m):
+            continue
         if role == "user":
             content = m.get("content")
             said = ("[图片/附件]" if isinstance(content, list)
