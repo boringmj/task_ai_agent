@@ -165,8 +165,8 @@ def _parse_json(text: str) -> dict | None:
 def _call_model(messages: list[dict], model: str):
     """单独一层,方便测试替掉(不花真钱、也不依赖网络)。"""
     from ..core import client
-    from ..llm import session_headers
-    return client.chat.completions.create(
+    from ..llm import _record_usage, session_headers
+    resp = client.chat.completions.create(
         model=model,
         messages=messages,
         temperature=0,
@@ -174,6 +174,13 @@ def _call_model(messages: list[dict], model: str):
         timeout=REVIEW_TIMEOUT,
         extra_headers=session_headers(),
     )
+    # 审查请求也是真花的钱:记在**发起它的那个 agent** 头上(审查常跑在复制出来的
+    # 上下文里,但那正是"谁请求了这条命令"的口径)。
+    try:
+        _record_usage(getattr(resp, "usage", None))
+    except Exception:  # noqa: BLE001 - 记账失败不该影响审查
+        pass
+    return resp
 
 
 def _render(template: str, values: dict[str, str]) -> str:

@@ -12,6 +12,7 @@ from . import Context, command
 
 _USAGE = """
 /subtasks            列出全部子 agent 的状态。已验收关闭的默认不列,用 all 看。
+                     末尾会给本会话所有子 agent 的合计用量(含已关闭的)。
 /subtasks <任务号>   看那一个的详情:任务是什么、什么状态、卡在等什么、
                      在它之前干到哪、对话和产出在哪。
                      任务号写 t2 或 2 都行。

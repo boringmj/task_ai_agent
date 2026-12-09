@@ -191,6 +191,8 @@ class AgentCtx:
     turn_start: dict = field(default_factory=dict)
     # 本会话累计
     total_usage: dict = field(default_factory=_empty_usage)
+    # 盘上的累计账**暂时读不了**时置位:这一轮先不落盘,别用内存里的零把旧账覆盖掉。
+    usage_unreadable: bool = False
 
     # 输出出口(rich Console)。None = 用真正那个终端。
     # 子 agent 的默认值是一块**自己的缓冲区**(见 tasks.py)—— 它说的话不该打到主终端:

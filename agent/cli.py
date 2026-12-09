@@ -707,6 +707,26 @@ def _ensure_session_title(text: str) -> None:
     session.set_session_title(sid, _fallback_title(text))
 
 
+def _load_session_usage(sid: str) -> None:
+    """把会话累计用量装回当前上下文。
+
+    `turn_start` 也要一起对齐 —— 否则重启后第一次 `/tokens` 会把整个历史算成
+    「本轮」(turn_start 是空的,差值就是全部)。
+    """
+    me = ctx.current()
+    loaded = session.load_usage(sid)
+    if loaded is None:
+        # 盘上那份暂时读不了(被占用/权限):本进程先按零显示,但**不要落盘**,
+        # 否则会用内存里的零把旧账覆盖掉。
+        loaded = session.empty_usage()
+        me.usage_unreadable = True
+    else:
+        me.usage_unreadable = False
+    me.total_usage = loaded
+    me.turn_start = dict(me.total_usage)
+    me.last_usage = {}
+
+
 def _bootstrap_session() -> tuple[list[dict], str]:
     """把"启动到可以收输入"这一段做完,返回 (对话历史, 当前会话 id)。
 
@@ -724,6 +744,7 @@ def _bootstrap_session() -> tuple[list[dict], str]:
     # 那一个,但**如果它正被另一个活着的 agent 用着,就另开一个新的**,不去抢 ——
     # 抢的话两边会共用一个对话历史和一块虚拟机磁盘,互相覆盖。
     session_id = current_session_id()
+    _load_session_usage(session_id)  # 重启后「本会话累计」仍算得出来
     claim_owner(session_id)          # 立刻登记占用,让别人知道这个会话正在被用
     session_note = session_note_text()
     history, resume_note = load_session(session_id)
@@ -814,8 +835,13 @@ def _handle_command(text: str, messages: list[dict]) -> tuple[bool, bool]:
     # 同时认识"会话"和"VM"两边;命令层只声明事实,不去 import VM 模块。
     if "session_reset" in cmd_ctx.events:
         cmd_result += session_reset_hint()
-        # `/new` 把对话清空了 —— 新对话要重新冻结当前记忆(它就是新对话的第一条)。
-        memory_history.freeze(messages, current_session_id())
+        # `/new` 是重新开始一场对话:累计用量也跟着归零(会话目录和旧账本还在,
+        # 但 `/tokens` 的「本会话」不该把已经丢弃的那段对话算进来)。
+        sid = current_session_id()
+        session.clear_usage(sid)
+        _load_session_usage(sid)
+        # 新对话要重新冻结当前记忆(它就是新对话的第一条)。
+        memory_history.freeze(messages, sid)
     if cmd_result:
         # 用终端默认亮度,别加 dim —— dim 是留给背景信息的(Docker/VM 状态、
         # 工作区路径那些)。命令结果是用户主动敲的、正要读的内容,/help 一次
@@ -831,8 +857,11 @@ def _handle_command(text: str, messages: list[dict]) -> tuple[bool, bool]:
         # 切完会话,把新会话的历史按原样重放一遍 —— 只说一句"已切到 X",
         # 用户看不到里面聊过什么。和启动时的重放共用同一套渲染,长得一样。
         _replay_history(messages, source="刚切到的会话")
+        # 换会话 = 换账本:累计用量跟着切过去,不能把上一个会话花的钱算在新会话头上。
+        sid = current_session_id()
+        _load_session_usage(sid)
         # 换过去的是**那个会话自己的历史**:它可能已经有冻结的记忆,也可能没有。
-        memory_history.ensure(messages, current_session_id())
+        memory_history.ensure(messages, sid)
         # 切过来的这段历史里已经通报过的,别再喊一遍(和启动时同一个理由:
         # delivered 只活在内存里,而任务属于某个会话,换个会话就该重新对一遍)
         loop.reconcile_announced(messages)

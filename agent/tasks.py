@@ -279,6 +279,27 @@ def task_dir(tid: str, sid: str | None = None) -> Path:
     return tasks_root(sid) / tid
 
 
+# `/new` 的分界:之后的清单/合计算"新对话的",之前的任务仍在盘上、仍可查,
+# 但不该再算进「本会话花了多少」—— `/tokens` 那边已经归零了。
+_TASKS_RESET = ".reset"
+
+
+def mark_reset(sid: str | None = None) -> None:
+    try:
+        root = tasks_root(sid or _sid())
+        root.mkdir(parents=True, exist_ok=True)
+        (root / _TASKS_RESET).write_text(_now(), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def _reset_marker(sid: str) -> str:
+    try:
+        return (tasks_root(sid) / _TASKS_RESET).read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+
+
 def _dir(t: Task) -> Path:
     """这个任务的文件该放哪 —— 认它**自己的**会话,不认"当前会话"。"""
     return task_dir(t.id, t.session or _sid())
@@ -1238,15 +1259,17 @@ def kill(tid: str) -> str:
             f"看它停没停用 /subtasks {tid}。")
 
 
-def _load(tid: str) -> Task | None:
+def _load(tid: str, sid: str | None = None) -> Task | None:
     """从磁盘读回来一个任务(进程重启后 _TASKS 是空的)。
+
+    `sid` 用来读**别的会话**的任务(见 adopt_session);不传就按当前会话。
 
     **必须把对话也读回来** —— 只读 meta 的话,resume 是从一个空历史开始的,它之前
     干的活全白做了,而它自己还不知道(它以为接着干,实际从零重来)。这是"看起来在
     恢复、其实在重做",比直接报错难发现得多。
     """
     try:
-        meta = json.loads((task_dir(tid) / "meta.json").read_text(encoding="utf-8"))
+        meta = json.loads((task_dir(tid, sid) / "meta.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
     fields = {k: v for k, v in meta.items() if k in Task.__dataclass_fields__}
@@ -1265,7 +1288,7 @@ def _load(tid: str) -> Task | None:
             # 老数据(没有 scratch 字段)按规矩补一块。会话取它自己的,取不到就按当前会话 ——
             # 和 _dir() 同一个口径(那边也是 `t.session or _sid()`)。
             t.fs = replace(t.fs, scratch=(scratch_scope(t.session or _sid(), t.id),))
-    t.messages = _load_messages(tid)
+    t.messages = _load_messages(tid, sid)
     # 系统前缀和原始任务描述不落盘,**等到真要续跑时再补**(见 _prepare_messages)——
     # recover() 会读回全部历史任务,在这里拼前缀等于每次启动都白扫一遍技能和记忆。
     #
@@ -1274,10 +1297,10 @@ def _load(tid: str) -> Task | None:
     return t
 
 
-def _load_messages(tid: str) -> list[dict]:
+def _load_messages(tid: str, sid: str | None = None) -> list[dict]:
     out: list[dict] = []
     try:
-        text = (task_dir(tid) / "messages.jsonl").read_text(encoding="utf-8")
+        text = (task_dir(tid, sid) / "messages.jsonl").read_text(encoding="utf-8")
     except OSError:
         return out
     for line in text.splitlines():
@@ -1317,7 +1340,66 @@ def recover() -> list[str]:
     return out
 
 
+def adopt_session(sid: str) -> int:
+    """把一个会话盘上的任务读进内存 —— `/switch` 过去之后用。
+
+    `recover()` 只在启动时扫**当时那个会话**;不补这一步,切到别的会话后
+    `/subtasks` 和它的合计都是空的,尽管盘上明明有任务和账。
+
+    切换前已经 `try_claim` 成功,说明那个会话没有别的活着的进程 —— 所以盘上的
+    `running/queued` 都是死的,和启动时一样摆成 `interrupted`(可 resume)。
+    """
+    root = tasks_root(sid)
+    if not root.is_dir():
+        return 0
+    added = 0
+    for d in sorted(root.iterdir()):
+        if not d.is_dir() or d.name in _TASKS:
+            continue
+        if not (d / "meta.json").is_file():
+            continue
+        t = _load(d.name, sid)
+        if t is None:
+            continue
+        if t.status in ("queued", "running"):
+            t.status = "interrupted"
+            t.ask = t.ask or "（中断在:正在跑的过程中）"
+            _save(t)
+        _TASKS[t.id] = t
+        added += 1
+    return added
+
+
 # ========================= 查询 =========================
+
+def _usage_total_line(my: str) -> str:
+    """本会话所有子 agent 的合计账 —— 包括已经验收关闭的(钱确实花过了)。"""
+    count = 0
+    total: dict = {}
+    marker = _reset_marker(my)
+    for t in _TASKS.values():
+        if t.session and t.session != my:
+            continue
+        if marker and (t.created or "") < marker:
+            continue                       # /new 之前作废的对话,不再算进本会话
+        usage = dict(t.usage or {})
+        if t.status == "running" and t.ctx is not None:
+            # 跑着的任务还没走到收尾,`t.usage` 里没有这一轮;它当前上下文的账是活的。
+            live = getattr(t.ctx, "total_usage", None)
+            if isinstance(live, dict):
+                for k, v in live.items():
+                    usage[k] = usage.get(k, 0) + (v or 0)
+        if not usage.get("requests"):
+            continue
+        count += 1
+        for k, v in usage.items():
+            total[k] = total.get(k, 0) + (v or 0)
+    if not total.get("requests"):
+        return ""
+    return (f"(本会话子 agent 合计:{count} 个 · {total.get('requests', 0)} 次请求 · "
+            f"输入 {total.get('prompt', 0):,}(命中 {total.get('cache_hit', 0):,} / "
+            f"{_rate(total)}) · 输出 {total.get('completion', 0):,})")
+
 
 def listing(show_closed: bool = False) -> str:
     """给人/给主 agent 看的任务清单。
@@ -1344,6 +1426,9 @@ def listing(show_closed: bool = False) -> str:
         lines.append(line)
     if closed and not show_closed:
         lines.append(f"(另有 {closed} 个已验收关闭的,用 /subtasks all 看)")
+    total = _usage_total_line(my)
+    if total:
+        lines.append(total)
     return "\n".join(lines) if lines else "(没有活跃的子 agent)"
 
 

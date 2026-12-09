@@ -54,6 +54,15 @@ def _record_usage(usage) -> None:
     total["prompt"] += last["prompt"]
     total["cache_hit"] += last["cache_hit"]
     total["cache_miss"] += last["cache_miss"]
+    if not c.is_sub and not c.usage_unreadable:
+        # **每收到一次用量就落盘。** 一轮里可能调用多次工具、发多次请求;只在轮末写
+        # 的话,中途崩溃/被强杀就丢掉这一轮的钱 —— 而成本账恰恰最需要覆盖这种时候。
+        # 盘上那份这次没读出来时**不写** —— 否则会用内存里的零把旧账覆盖掉。
+        try:
+            from . import session
+            session.save_usage(session.current_session_id(), total)
+        except Exception:  # noqa: BLE001 - 记账失败不该影响对话
+            pass
 
 
 def context_ratio() -> float:
@@ -127,18 +136,24 @@ def usage_detail() -> str:
     工具就有几次请求,每次都重发了整个历史。
     """
     c = ctx.current()
-    if not c.last_usage.get("prompt"):
+    if not c.last_usage.get("prompt") and not c.total_usage.get("requests"):
         return "(还没有用量数据)"
-    used = c.last_usage["prompt"]
-    pct = (used / MAX_CONTEXT_TOKENS * 100) if MAX_CONTEXT_TOKENS else 0.0
+    lines = []
+    if c.last_usage.get("prompt"):
+        used = c.last_usage["prompt"]
+        pct = (used / MAX_CONTEXT_TOKENS * 100) if MAX_CONTEXT_TOKENS else 0.0
+        lines.append(f"上下文 {used:,}/{MAX_CONTEXT_TOKENS:,} tokens({pct:.1f}%)")
+    else:
+        # 重启后还没发过请求:累计账在盘上,但"现在上下文多大"确实不知道。
+        lines.append("上下文:(重启后还没有新请求)")
     t = _turn_usage()
-    tc, tr = t["completion"], t["requests"]
+    if t["requests"]:
+        lines.append(f"本轮:{t['requests']} 次请求,{_in_out(t)},"
+                     f"输出 {t['completion']:,} tokens")
     ac, ar = c.total_usage["completion"], c.total_usage["requests"]
-    return (
-        f"上下文 {used:,}/{MAX_CONTEXT_TOKENS:,} tokens({pct:.1f}%)\n"
-        f"本轮:{tr} 次请求,{_in_out(t)},输出 {tc:,} tokens\n"
-        f"本会话:{ar} 次请求,{_in_out(c.total_usage)},累计输出 {ac:,} tokens"
-    )
+    lines.append(f"本会话:{ar} 次请求,{_in_out(c.total_usage)},"
+                 f"累计输出 {ac:,} tokens")
+    return "\n".join(lines)
 
 
 def session_headers() -> dict[str, str]:

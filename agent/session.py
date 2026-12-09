@@ -7,6 +7,7 @@
       index.json            索引:哪个工作区有哪些会话、最后跑的是哪个
       <随机 id>/
         messages.jsonl      对话历史,一行一条消息(第一行是元信息)
+        usage.json          主会话累计用量(重启后仍能算这场会话花了多少)
         memory_seen.sha     上次冻结/通知时的记忆哈希(见 memory_history)
         owner.json          占用者(现在只用来提醒冲突,将来可升级成锁)
         work-<id>.qcow2     该会话专属的虚拟机磁盘(装过的软件、写过的文件都在这)
@@ -154,6 +155,70 @@ def session_dir(sid: str) -> Path:
 def session_file(sid: str) -> Path:
     """对话历史文件。放在会话目录里,目录名已表明是哪个会话,所以文件名不用重复。"""
     return session_dir(sid) / "messages.jsonl"
+
+
+# 主会话的累计用量。子 agent 的账在自己的 meta.json 里;主会话原来只活在内存,
+# 重启后「这场会话花了多少」就只剩一半 —— 这里把它落到会话目录。
+USAGE_FILE = "usage.json"
+_USAGE_FIELDS = ("requests", "prompt", "completion", "cache_hit", "cache_miss")
+
+
+def usage_file(sid: str) -> Path:
+    return session_dir(sid) / USAGE_FILE
+
+
+def empty_usage() -> dict:
+    return {k: 0 for k in _USAGE_FIELDS}
+
+
+def load_usage(sid: str) -> dict | None:
+    """读回主会话累计用量。
+
+    返回 None 表示**暂时读不了**(权限、被占用)—— 调用方不能拿全零去覆盖磁盘上那份
+    旧账;文件不存在或内容坏掉则返回全零,那是真的没有可用的账。
+    """
+    try:
+        text = usage_file(sid).read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return empty_usage()
+    except OSError:
+        return None
+    out = empty_usage()
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return out                      # 内容坏了:没有可用数据
+    if not isinstance(data, dict):
+        return out
+    for k in _USAGE_FIELDS:
+        value = data.get(k)
+        if not isinstance(value, (int, float)) or isinstance(value, bool):
+            continue
+        try:
+            out[k] = int(value)         # NaN / Infinity 也要挡住:它们能过 json.loads
+        except (ValueError, OverflowError):
+            pass
+    return out
+
+
+def save_usage(sid: str, usage: dict) -> None:
+    """把主会话累计用量原子地写回。写失败不抛 —— 存不下不该打断对话。"""
+    try:
+        payload = {k: int((usage or {}).get(k, 0) or 0) for k in _USAGE_FIELDS}
+        path = usage_file(sid)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=1), encoding="utf-8")
+        os.replace(tmp, path)
+    except (OSError, TypeError, ValueError, OverflowError):
+        pass
+
+
+def clear_usage(sid: str) -> None:
+    try:
+        usage_file(sid).unlink(missing_ok=True)
+    except OSError:
+        pass
 
 
 def owner_file(sid: str) -> Path:

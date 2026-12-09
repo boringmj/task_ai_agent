@@ -11,7 +11,8 @@ from .core import (
     cap_tool_result,
     client,
 )
-from .llm import stream_model, context_ratio, begin_turn, session_headers, prethink
+from .llm import (_record_usage, stream_model, context_ratio, begin_turn,
+                  session_headers, prethink)
 from .tools.media import inject_pending_images
 from .tools.net import reset_turn_searches
 from .tools.registry import TOOLS, dispatch, dispatch_interruptibly, is_long_running
@@ -89,6 +90,8 @@ def compact(messages: list[dict], keep_recent: int = 0) -> str:
             extra_headers=session_headers(),     # 压缩也是同一段会话里的请求
             **kwargs,
         )
+        # 压缩也要花钱 —— 不记账的话「本会话花了多少」永远少这一块。
+        _record_usage(getattr(resp, "usage", None))
         return (resp.choices[0].message.content or "").strip()
 
     summary = ""

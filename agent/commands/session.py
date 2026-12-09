@@ -62,6 +62,7 @@ def cmd_reset(ctx: Context) -> str:
     # **子 agent 要一起收掉。** 否则它们还挂着:跑着的继续烧 token(花在一段已经不要了
     # 的对话上),干完的继续按「待办」通报进刚清空的新对话 —— 实测就是这个现象。
     note = tasks.clear_for_reset()
+    tasks.mark_reset(sid)       # 之后的合计只算新对话派出去的活
 
     # 只声明"会话被重置了"这个事实。虚拟机没跟着重置、要不要提醒用户 —— 那是 VM 那边
     # 的事,由 cli 接上(见 commands/__init__.py 里 events 的说明)。
@@ -168,6 +169,8 @@ def cmd_switch(ctx: Context) -> str:
 
     release_owner(cur)          # 先拿到新的,再放旧的 —— 反过来的话认领失败就没主了
     set_current_session(target)
+    # 目标任务盘上的子 agent 也读进来,否则 /subtasks 与合计在切过去之后是空的。
+    tasks.adopt_session(target)
 
     hist, note = load_session(target)
     kept = 0
