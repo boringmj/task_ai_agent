@@ -470,6 +470,25 @@ def _build_messages(t: Task) -> list[dict]:
     return msgs
 
 
+def _prepare_messages(t: Task) -> None:
+    """真正开跑前,把开场必须有的东西补齐(只补缺的)。
+
+    · **系统前缀**:运行中新增的消息逐条落盘(见 loop._persist),但派活时拼好的
+      system prompt / 工具指南 / 记忆不在其中 —— 重启读回来必须补上,否则续跑的是
+      一个「没受过训」的 agent。**延迟到这一刻**,是为了 recover() 读一堆历史任务时
+      不必每个都扫一遍技能目录、读一遍记忆。
+    · **原始任务描述**:进程在第一条 user 消息落盘之前就挂了的话,续跑时只会把主 agent
+      的答复发出去,任务描述永远进不了对话。只在**续跑**时补 —— 新派的活由 loop.run
+      自己发,补了就是发两遍。
+    """
+    first_is_prefix = bool(t.messages) and t.messages[0].get("role") == "system" \
+        and not str(t.messages[0].get("content") or "").startswith("（子 agent 内部出错")
+    if not first_is_prefix:
+        t.messages = _build_messages(t) + t.messages
+    if t.resumed and not any(m.get("role") == "user" for m in t.messages):
+        t.messages.append({"role": "user", "content": t.prompt})
+
+
 def dispatch(prompt: str, vm: bool = False, wait: bool = True,
              timeout: float | None = None, fs: FsGrant | None = None) -> dict:
     """派一件活给子 agent。返回一个结果字典(不是字符串 —— 调用方要按状态分支)。"""
@@ -515,6 +534,8 @@ def dispatch(prompt: str, vm: bool = False, wait: bool = True,
 
 
 def _start(t: Task) -> None:
+    # 老任务可能是从盘上读回来的:系统前缀和原始任务描述不在 messages.jsonl 里。
+    _prepare_messages(t)
     # **新的一轮 = 新的一份结果,必须重新通报。** delivered 记的是「这一轮的结果
     # 交到主 agent 手上了吗」,不是「这个任务曾经交过一次」—— 上一轮交代的是
     # 「它被中断了 / 它问你话 / 上一次干完了」,不该替这一轮把话说完。
@@ -631,11 +652,19 @@ def _run(t: Task) -> None:
     """
     # session 的口径和 _dir() 一致(t.session or _sid()):恢复回来的任务带着
     # 自己的会话,极少数没带的,落账到当前会话总比丢了好。
-    c = ctx.AgentCtx(role="sub", task_id=t.id, label=t.id, vm_grant=t.vm,
-                     fs=t.fs, console=_buffer_console(t.id), session=t.session or _sid())
-    t.ctx = c                                     # 保留引用,供 /subtasks 查状态
+    c = None
     outcome = "done"
+    # **每轮从零开始。** t.result 会在失败/中断时保留上一轮的报告,收尾的 _say 再把它
+    # 打一遍 —— 看起来像这一轮的产出。先清掉,失败就是失败,不冒充结果。
+    t.result = ""
     try:
+        # **构造上下文也要在 try 里。** 它可能因为授权、VM 或输出缓冲失败而抛异常;
+        # 放在外面的话线程当场就没了,任务永远停在 running —— 外面只能干等一个已经
+        # 死掉的活,连「它失败了」都收不到。宁可记成 failed,至少主 agent 知道该重派。
+        c = ctx.AgentCtx(role="sub", task_id=t.id, label=t.id, vm_grant=t.vm,
+                         fs=t.fs, console=_buffer_console(t.id),
+                         session=t.session or _sid())
+        t.ctx = c                                 # 保留引用,供 /subtasks 查状态
         with ctx.use(c):
             t.result = loop_run(t, c)
         if c.truncated:
@@ -649,41 +678,59 @@ def _run(t: Task) -> None:
             #   · /switch 换会话 → interrupted(**暂停**,切回去还能接着做)
             # 两者在报告里说的话完全不同,不能混成一种。
             outcome = t.cancel_status or "closed"
+        elif c.failed:
+            # 模型调用失败(网络/超时)。loop 返回的是一句报错字符串,不能当报告收下 ——
+            # 否则主 agent 收到「完成」,实际什么都没干成。
+            outcome = "failed"
+            t.error = t.result or "调用模型失败"
         elif c.suspend:
             outcome, t.ask = "waiting_input", str(c.suspend.get("ask") or "")
-    except Exception as exc:  # noqa: BLE001 - 子 agent 崩溃不能带走主 agent
+    # **BaseException,不是 Exception。** 这条线程是 daemon,任何漏出去的中断都只会
+    # 静默杀掉它:任务卡在 running、等待者永远等不到 notifier。收在这里至少能落成
+    # failed 并叫醒等它的人。
+    except BaseException as exc:  # noqa: BLE001 - 子 agent 崩溃不能带走主 agent
         outcome = "failed"
         t.error = f"{type(exc).__name__}: {exc}"
-        t.messages.append({"role": "system", "content": "（子 agent 内部出错:\n"
-                            + traceback.format_exc()[-2000:] + "）"})
+        msg = {"role": "system", "content": "（子 agent 内部出错:\n"
+               + traceback.format_exc()[-2000:] + "）"}
+        t.messages.append(msg)
+        # **也要落盘。** 只留内存的话,重启后 /subtasks <id> log 看不到崩溃栈,
+        # 而 _prepare_messages 里「开头是这条报错就不算前缀」的判断也永远碰不到它。
+        append_message(t.id, msg)
     finally:
         # **状态、落盘、通报按这个顺序走,而且都在最后一起做。** 先设状态再发通报的话,
         # 外面轮询到 status == "done" 的那一刻通报还没入队(pending_notifications 会
         # 返回空)—— 结果就是"后台干完了但主 agent 永远收不到"。发通报放在设状态之后、
         # 唤醒等待者之前,这两个都发生在同一段不可被打断的收尾里。
-        t.status = outcome
-        # **累加,不是覆盖** —— 一个任务可能跑了好几轮(挂起→答复、中断→接着做、
-        # 验收后又被叫起来),人要的是它**一共**花了多少(见 _add_usage)。
-        t.usage = _add_usage(t.usage or {}, c.total_usage)
-        t.updated = _now()
-        # 消息是逐条落盘的(见 append_message),收尾不用再整体重写 ——
-        # 只有它自己被压缩过的那种情况才需要,那个由 loop 负责调 rewrite_messages
-        _save(t)
-        # 花了多少,给**人**看,不给主 agent —— 报告里那句"12 次请求 / 8400 tokens"是
-        # 纯账目,主 agent 拿它做不了任何决定,却要为它把整段上下文重发一遍。
-        #
-        # **必须用 c.console,不能用 ctx.out()**:这段 finally 在 `with ctx.use(c)` **外面**,
-        # 那时 ctx.current() 已经不是这个子 agent 了 —— ctx.out() 会解析到**真正的终端**,
-        # 于是:① 它的话漏到主终端上(哪怕没被接管);② 一个 daemon 线程在解释器关闭时
-        # 写 stdout,会直接触发 "Fatal Python error: could not acquire lock for
-        # <_io.BufferedWriter name='<stdout>'>"。两条都踩过。
         try:
-            _say(c, t)               # 先把它说的话打出来,账目跟在后面当页脚
-            c.console.print(f"{t.id} [{t.status}] {_cost_line(t)}",
-                            style="dim", markup=False)
-        except Exception:  # noqa: BLE001
-            pass
-        t.notifier.set()
+            t.status = outcome
+            # **累加,不是覆盖** —— 一个任务可能跑了好几轮(挂起→答复、中断→接着做、
+            # 验收后又被叫起来),人要的是它**一共**花了多少(见 _add_usage)。
+            # 上下文都没建起来时 c 是 None:这一轮的账是 0,但状态、落盘、通报一样要走完。
+            t.usage = _add_usage(t.usage or {}, c.total_usage if c is not None else {})
+            t.updated = _now()
+            # 消息是逐条落盘的(见 append_message),收尾不用再整体重写 ——
+            # 只有它自己被压缩过的那种情况才需要,那个由 loop 负责调 rewrite_messages
+            _save(t)
+            # 花了多少,给**人**看,不给主 agent —— 报告里那句"12 次请求 / 8400 tokens"是
+            # 纯账目,主 agent 拿它做不了任何决定,却要为它把整段上下文重发一遍。
+            #
+            # **必须用 c.console,不能用 ctx.out()**:这段 finally 在 `with ctx.use(c)` **外面**,
+            # 那时 ctx.current() 已经不是这个子 agent 了 —— ctx.out() 会解析到**真正的终端**,
+            # 于是:① 它的话漏到主终端上(哪怕没被接管);② 一个 daemon 线程在解释器关闭时
+            # 写 stdout,会直接触发 "Fatal Python error: could not acquire lock for
+            # <_io.BufferedWriter name='<stdout>'>"。两条都踩过。
+            if c is not None:
+                try:
+                    _say(c, t)       # 先把它说的话打出来,账目跟在后面当页脚
+                    c.console.print(f"{t.id} [{t.status}] {_cost_line(t)}",
+                                    style="dim", markup=False)
+                except Exception:  # noqa: BLE001
+                    pass
+        finally:
+            # **最后一道保险:不管落盘/打印怎么炸,等它的人都必须被叫醒。**
+            # 漏了这一下,状态会停在 running,而外面在干等一个不会来的通知。
+            t.notifier.set()
 
 
 def loop_run(t: Task, c: ctx.AgentCtx) -> str:
@@ -1219,6 +1266,9 @@ def _load(tid: str) -> Task | None:
             # 和 _dir() 同一个口径(那边也是 `t.session or _sid()`)。
             t.fs = replace(t.fs, scratch=(scratch_scope(t.session or _sid(), t.id),))
     t.messages = _load_messages(tid)
+    # 系统前缀和原始任务描述不落盘,**等到真要续跑时再补**(见 _prepare_messages)——
+    # recover() 会读回全部历史任务,在这里拼前缀等于每次启动都白扫一遍技能和记忆。
+    #
     # 悬空的工具调用补上说明 —— 不补的话,续跑的第一步就是 400
     _session.repair_dangling(t.messages)
     return t

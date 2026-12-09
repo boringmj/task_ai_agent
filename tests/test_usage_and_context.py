@@ -242,6 +242,15 @@ def test_the_stream_is_stitched_back_into_one_call(monkeypatch, spoken):
         "不开这个就没有用量帧,账目全是 0"
 
 
+def test_the_stream_request_carries_an_idle_timeout(monkeypatch, spoken):
+    """不显式传超时就是 SDK 默认的 600 秒 —— 一个卡死的请求会把整轮拖十分钟。"""
+    _out, stream = _stream([_chunk(content="好")], monkeypatch, spoken)
+    if llm.TIMEOUT_KW:
+        assert stream.seen["timeout"] == llm.REQUEST_TIMEOUT
+    else:                       # REQUEST_TIMEOUT=0:按文档不显式限定
+        assert "timeout" not in stream.seen
+
+
 def test_reasoning_can_be_hidden_behind_a_hint(monkeypatch, spoken):
     """折叠模式:不刷思考正文,但思考内容仍要随 assistant 消息回传(API 要求)。"""
     monkeypatch.setattr(llm, "REASONING_VERBOSE", False)

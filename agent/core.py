@@ -35,6 +35,16 @@ if DEEPSEEK_TOOLS_BASE_URL.endswith("/v1"):
 # 少数第三方网关要求每个请求带一个会话标识头。默认不发送 ——
 # 这是兼容配置,不是默认行为;填头名(如 x-xxx-session)后才会带上。
 SESSION_HEADER = os.environ.get("SESSION_HEADER", "").strip()
+# 单次模型请求的空闲超时(秒)。流式下 SDK 按「两次收到数据之间」计时,所以它管的是
+# 「多久没动静算断」,不是总时长 —— 正文一直在流就不会被打断。不设的话 SDK 默认 600 秒:
+# 一个卡死的请求会把整轮拖十分钟,期间 Ctrl+C 也只能等它回来。设 0 = 不显式限定。
+try:
+    REQUEST_TIMEOUT = float(os.environ.get("REQUEST_TIMEOUT", "120").strip() or 0)
+except ValueError:
+    raise ValueError(
+        "REQUEST_TIMEOUT 必须是数字(秒),例如 120;设 0 = 用 SDK 默认的 600 秒。"
+        f"当前值:{os.environ.get('REQUEST_TIMEOUT')!r}"
+    ) from None
 _FALSE = ("0", "false", "off", "no", "否")
 
 

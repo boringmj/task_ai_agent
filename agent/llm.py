@@ -10,6 +10,7 @@ from .core import (
     MODEL,
     MAX_CONTEXT_TOKENS,
     REASONING_VERBOSE,
+    REQUEST_TIMEOUT,
     SESSION_HEADER,
     client,
 )
@@ -24,6 +25,10 @@ PRETHINK_MAX_TOKENS = int(os.environ.get("PRETHINK_MAX_TOKENS", "1200"))
 PRETHINK_CONTEXT_MESSAGES = int(os.environ.get("PRETHINK_CONTEXT_MESSAGES", "12"))
 PRETHINK_CONTEXT_CHARS = int(os.environ.get("PRETHINK_CONTEXT_CHARS", "1500"))
 PRETHINK_INPUT_CHARS = int(os.environ.get("PRETHINK_INPUT_CHARS", "12000"))
+
+# 所有对话请求共用的超时参数(见 core.REQUEST_TIMEOUT)。**必须显式传**:
+# 不传就是 SDK 默认的 600 秒,一次卡死的请求会让整轮僵在那儿。
+TIMEOUT_KW = {"timeout": REQUEST_TIMEOUT} if REQUEST_TIMEOUT > 0 else {}
 
 # 用量**记在当前 agent 的上下文里**(见 ctx.py),不再是进程级的一份 ——
 # 否则子 agent 和主 agent 的账会混在一起,连"该压谁的上下文"都判不出来。
@@ -302,6 +307,7 @@ def stream_model(messages: list[dict]) -> tuple[str, list[dict], str]:
         "model": MODEL, "messages": messages, "tools": TOOLS, "stream": True,
         "stream_options": {"include_usage": True},  # 让末尾那一帧带上 token 用量
         "extra_headers": session_headers(),         # 配了才带,默认空
+        **TIMEOUT_KW,
     }
     if want_title:
         # 官方在**首轮回答时顺带生成**标题,不额外计费,也不用多一次请求。

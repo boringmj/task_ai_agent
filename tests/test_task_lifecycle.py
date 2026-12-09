@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import json
+import threading
 
 import helpers
 import pytest
@@ -434,6 +435,92 @@ def test_a_restart_remembers_which_session_the_task_belongs_to(model):
 
     assert t.session == sid, "会话没落盘 —— 读回来的任务成了无主的"
     assert t.fs.scratch == (f".tmp/{sid}/{tid}/",), "临时区也该认得出是哪个会话的"
+
+
+def test_a_restart_restores_the_system_prefix(model):
+    """系统前缀**不落盘**(运行中只追加新消息),读回来时必须补上。
+
+    不补的话,续跑的子 agent 没有规则、没有工具指南、也没有记忆 —— 它不知道自己
+    是子 agent、该往哪儿写报告、该怎么交结果。这是"看起来在恢复、其实在瞎干"。
+    """
+    model.reply("干完了。")
+    tid = tasks.dispatch("干活", fs=helpers.grant(), wait=False)["task_id"]
+    helpers.wait_status(tid, ("done", "failed"))
+    n_sys = sum(1 for m in tasks.get(tid).messages if m["role"] == "system")
+
+    tasks._TASKS.clear()                       # 模拟:进程重启
+    t = tasks.get(tid)
+    assert not (t.messages and t.messages[0].get("role") == "system"), \
+        "前缀该等到真要续跑时再拼 —— 启动时给一堆历史任务扫技能/记忆太贵"
+
+    tasks._prepare_messages(t)
+    assert t.messages[0]["role"] == "system"
+    assert t.messages[0]["content"] == tasks.prompts.load("common")
+    assert sum(1 for m in t.messages if m["role"] == "system") == n_sys
+    assert any(m["role"] == "user" for m in t.messages), "对话本体也要在"
+
+    # 再准备一次不能把前缀插两遍
+    tasks._prepare_messages(t)
+    assert (sum(1 for m in t.messages if m["role"] == "system")
+            == n_sys), f"前缀被插重了:{t.messages[:3]}"
+
+
+def test_a_resume_restores_the_task_description_if_it_never_landed():
+    """进程在第一条 user 落盘前就挂了:续跑时不能只带主 agent 的答复,把原始任务弄丢。"""
+    t = tasks.Task(id="t11", prompt="把仓库扫一遍", session=tasks._sid(),
+                   status="failed")
+    t.resumed.append("再试一次")
+
+    tasks._prepare_messages(t)
+
+    users = [m for m in t.messages if m["role"] == "user"]
+    assert users and users[0]["content"] == "把仓库扫一遍", \
+        f"原始任务描述没补回来:{users}"
+
+
+def test_a_fresh_dispatch_does_not_duplicate_the_prompt():
+    """新派的活由 loop.run 自己发任务描述 —— 这里补了就是发两遍。"""
+    t = tasks.Task(id="t12", prompt="新活", session=tasks._sid(), status="queued")
+
+    tasks._prepare_messages(t)
+
+    assert not any(m["role"] == "user" for m in t.messages)
+
+
+def test_a_model_call_failure_is_reported_as_failed_not_done(monkeypatch):
+    """loop 返回的「调用模型失败」不能当报告收下 —— 否则主 agent 收到的状态是「完成」。"""
+    t = tasks.Task(id="t13", prompt="干活", session=tasks._sid(), status="running")
+    t.notifier = threading.Event()
+
+    def fake_loop(task, c):
+        c.failed = True
+        return "错误: 调用模型失败(APITimeoutError: timed out)"
+
+    monkeypatch.setattr(tasks, "loop_run", fake_loop)
+    tasks._run(t)
+
+    assert t.status == "failed", "子 agent 报完成,实际一步都没干成"
+    assert "APITimeoutError" in (t.error or "")
+    assert t.notifier.is_set()
+
+
+def test_a_context_construction_failure_is_reported_not_hidden(monkeypatch):
+    """构造上下文时炸了,线程不能就这么没了 —— 任务必须落到 failed 并叫醒等待者。"""
+    t = tasks.Task(id="t9", prompt="随便一件活", session=tasks._sid(),
+                   status="running")
+    t.result = "上一轮的报告"
+    t.notifier = threading.Event()
+
+    def boom(**kwargs):
+        raise RuntimeError("上下文建不起来")
+
+    monkeypatch.setattr(tasks.ctx, "AgentCtx", boom)
+    tasks._run(t)
+
+    assert t.status == "failed"
+    assert "RuntimeError" in (t.error or "")
+    assert t.result == "", "失败的一轮不该把上一轮的报告当成这一轮的产出"
+    assert t.notifier.is_set(), "没人收到通知,等它的那一方会一直干等"
 
 
 # ============================== 清单与说话 ==============================

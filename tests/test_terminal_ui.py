@@ -13,7 +13,7 @@ from types import SimpleNamespace as NS
 import pytest
 from rich.console import Console
 
-from agent import cli, ctx, llm, loop, ui
+from agent import cli, ctx, llm, loop, session, ui
 
 
 def _plain() -> Console:
@@ -280,3 +280,22 @@ def test_verbose_command_rejects_an_unknown_level():
     out = dispatch("/verbose 吵死了", Context(messages=[]))
     assert "不认识" in out
     assert "安静" in out and "全部" in out
+
+
+# ============================== 重放 ==============================
+
+def test_replay_does_not_show_program_messages_as_user(monkeypatch):
+    """压缩摘要以 user 身份进对话,但重放时必须打成「系统 >」,不是「你 >」。"""
+    buf = io.StringIO()
+    monkeypatch.setattr(cli, "console", Console(file=buf, width=80))
+    monkeypatch.setattr(cli, "SESSION_RESUME_MESSAGES", 10)
+
+    cli._replay_history([
+        {"role": "user", "content": session.SYSTEM_TAG + " (以上对话已压缩:摘要)"},
+        {"role": "user", "content": "我自己说的"},
+    ])
+
+    out = buf.getvalue()
+    assert "系统 > " in out
+    assert "你 > 我自己说的" in out
+    assert "你 > " + session.SYSTEM_TAG not in out, "摘要被当成了用户发言"

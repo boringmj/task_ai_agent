@@ -36,6 +36,9 @@ def compact(messages: list[dict], keep_recent: int = 0) -> str:
 
     req = head + [{"role": "user", "content": prompts.load("compact_instruction")}]
     try:
+        # **这里不套 REQUEST_TIMEOUT。** 压缩是非流式调用,那个值在流式下是「多久
+        # 没收到数据算断」,在这里会变成整次请求的硬上限 —— 上下文快满时预填 + 生成
+        # 摘要很容易超过 120 秒,套上去反而让自动压缩失败。留给 SDK 默认(600 秒)。
         resp = client.chat.completions.create(
             model=MODEL, messages=req, tools=TOOLS,
             extra_headers=session_headers(),     # 压缩也是同一段会话里的请求
@@ -317,6 +320,7 @@ def _run_turn(user_input: str | None, messages: list[dict], max_steps: int | Non
     ctx.current().file_ops_this_turn = False  # 快照门控的轮次起点(见 snapshot.end_of_turn)
     ctx.current().snapshot_before_taken = False  # 本轮还没拍轮前基线(见 snapshot.pre_turn)
     ctx.current().streamed_reply = ""       # 上一轮流式打过的正文,别让这一轮误判成"已打过"
+    ctx.current().failed = False            # 上一轮的失败旗子别带到这一轮(主 agent 复用上下文)
     begin_turn()           # 记下用量起点 —— 一轮里每调一次工具就多发一次请求,
                            # 结尾那行统计要把这一轮的全部算进来,不能只看最后一次
 
@@ -390,6 +394,10 @@ def _run_turn(user_input: str | None, messages: list[dict], max_steps: int | Non
         try:
             content, tool_calls, reasoning = stream_model(messages)
         except Exception as exc:  # noqa: BLE001 - 网络/流中断,给提示而不是崩掉
+            # **留个旗子。** 光返回错误串的话,子 agent 的收尾会把它当成一份正常报告、
+            # 状态记成 done —— 主 agent 收到「[完成]」,拿到的却是一句报错。主 agent
+            # 不看这个旗子(用户照样看到错误提示),只有 tasks._run 用它定状态。
+            ctx.current().failed = True
             return f"错误: 调用模型失败({type(exc).__name__}: {exc})"
 
         # 把模型这一轮的回复放回对话历史,messages 就是 agent 的全部记忆。
