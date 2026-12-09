@@ -76,6 +76,21 @@ def test_tui_is_available_on_a_real_terminal(monkeypatch):
     assert tui.available() is True
 
 
+def test_the_repaint_interval_is_configurable(monkeypatch):
+    """默认 0.1 秒;写坏了退回默认,越界夹到 0~1 秒。"""
+    monkeypatch.delenv("AGENT_TUI_FLUSH", raising=False)
+    assert tui._flush_seconds() == 0.1
+
+    monkeypatch.setenv("AGENT_TUI_FLUSH", "0.05")
+    assert tui._flush_seconds() == 0.05
+
+    monkeypatch.setenv("AGENT_TUI_FLUSH", "抱错了")
+    assert tui._flush_seconds() == 0.1
+
+    monkeypatch.setenv("AGENT_TUI_FLUSH", "-3")
+    assert tui._flush_seconds() == 0.0
+
+
 # ============================== manual 确认 ==============================
 
 def test_confirm_request_is_answered_by_the_ui(monkeypatch):
@@ -401,14 +416,13 @@ def test_the_loop_answers_a_manual_confirm(monkeypatch):
     """工作线程的确认请求真的会被 UI 循环接住,并把 y 送回工作线程。"""
     import contextlib
 
-    import prompt_toolkit.patch_stdout as patch_mod
     from prompt_toolkit import PromptSession
     from prompt_toolkit.input import create_pipe_input
     from prompt_toolkit.output import DummyOutput
 
     _quiet(monkeypatch)
-    monkeypatch.setattr(patch_mod, "patch_stdout",
-                        lambda *a, **k: contextlib.nullcontext())
+    monkeypatch.setattr(tui, "_stdout_to_prompt",
+                        lambda *a, **k: contextlib.nullcontext(io.StringIO()))
     seen: dict = {}
 
     def fake_run(messages, text):
@@ -449,14 +463,13 @@ def test_ctrl_c_cancels_the_turn_without_exiting(monkeypatch):
     """Ctrl+C 打在输入框上:置工作线程的 cancel_event,程序继续跑。"""
     import contextlib
 
-    import prompt_toolkit.patch_stdout as patch_mod
     from prompt_toolkit import PromptSession
     from prompt_toolkit.input import create_pipe_input
     from prompt_toolkit.output import DummyOutput
 
     _quiet(monkeypatch)
-    monkeypatch.setattr(patch_mod, "patch_stdout",
-                        lambda *a, **k: contextlib.nullcontext())
+    monkeypatch.setattr(tui, "_stdout_to_prompt",
+                        lambda *a, **k: contextlib.nullcontext(io.StringIO()))
     seen: dict = {}
 
     def fake_run(messages, text):
@@ -500,15 +513,14 @@ def test_the_prompt_and_status_bar_are_drawn(monkeypatch):
     """注入一个真 VT 输出,确认提示符和底部状态栏真的画出来了(不只是逻辑跑通)。"""
     import contextlib
 
-    import prompt_toolkit.patch_stdout as patch_mod
     from prompt_toolkit import PromptSession
     from prompt_toolkit.data_structures import Size
     from prompt_toolkit.input import create_pipe_input
     from prompt_toolkit.output.vt100 import Vt100_Output
 
     _quiet(monkeypatch)
-    monkeypatch.setattr(patch_mod, "patch_stdout",
-                        lambda *a, **k: contextlib.nullcontext())
+    monkeypatch.setattr(tui, "_stdout_to_prompt",
+                        lambda *a, **k: contextlib.nullcontext(io.StringIO()))
     monkeypatch.setattr(cli, "_run_turn", lambda messages, text: None)
 
     buf = io.StringIO()
@@ -550,14 +562,13 @@ def test_the_whole_loop_works_through_a_pipe(monkeypatch):
     """
     import contextlib
 
-    import prompt_toolkit.patch_stdout as patch_mod
     from prompt_toolkit import PromptSession
     from prompt_toolkit.input import create_pipe_input
     from prompt_toolkit.output import DummyOutput
 
     _quiet(monkeypatch)
-    monkeypatch.setattr(patch_mod, "patch_stdout",
-                        lambda *a, **k: contextlib.nullcontext())
+    monkeypatch.setattr(tui, "_stdout_to_prompt",
+                        lambda *a, **k: contextlib.nullcontext(io.StringIO()))
     seen = []
 
     def fake_run(messages, text):

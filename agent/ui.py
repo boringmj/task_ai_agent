@@ -1,6 +1,8 @@
-"""终端的**原地刷新**能力:工具进度行、流式正文、参数截断。
+"""终端的**原地刷新**能力:工具进度行、流式正文、流式思考、参数截断。
 
-这里只做 L1:不接管屏幕、不换输入模型,靠 rich 的 `Live` 在最后一行原地重绘。
+逐行模式下靠 rich 的 `Live` 在最后一行原地重绘;固定输入行模式(L2,见 tui.py)
+下最后几行归 prompt_toolkit,这里改用输入行右侧的状态,外加输入行上方一行可以
+反复重写的「思考行」(见 `ReasoningStream`)。
 一旦不是真终端(管道 / 重定向 / 测试的 StringIO),一律退回逐行输出 —— 那些场景
 要的是**完整、可解析**的文本,不是光标控制。
 
@@ -14,10 +16,12 @@ live 区**上面**,不会把进度行冲烂。这也是不自己写光标控制�
 from __future__ import annotations
 
 import os
+import re
 import threading
 import time
 from contextlib import contextmanager
 
+from rich.cells import cell_len
 from rich.live import Live
 from rich.markdown import Markdown
 from rich.text import Text
@@ -63,15 +67,17 @@ TUI_ACTIVE = False
 _status_lock = threading.RLock()
 _tool_status: tuple[str, float, str] | None = None   # (名字, 开始时间, 截短参数)
 _stream_status = ""                                   # 「AI 输出中… N 字」
+_thinking_status = ""                                 # 「思考中… N 字」
 
 
 def set_tui(active: bool) -> None:
     """由 tui.py 在进入/退出固定输入行时置。置上后不再用 rich Live。"""
-    global TUI_ACTIVE, _tool_status, _stream_status
+    global TUI_ACTIVE, _tool_status, _stream_status, _thinking_status
     with _status_lock:
         TUI_ACTIVE = bool(active)
         _tool_status = None
         _stream_status = ""
+        _thinking_status = ""
 
 
 def set_tool_status(name: str, args: str) -> None:
@@ -98,6 +104,18 @@ def clear_stream_status() -> None:
         _stream_status = ""
 
 
+def set_thinking_status(chars: int) -> None:
+    global _thinking_status
+    with _status_lock:
+        _thinking_status = f"思考中… {chars} 字"
+
+
+def clear_thinking_status() -> None:
+    global _thinking_status
+    with _status_lock:
+        _thinking_status = ""
+
+
 def _main_tui() -> bool:
     """只有**主 agent**的进度才进主终端的工具栏。
 
@@ -120,7 +138,95 @@ def status_text() -> str:
         if _tool_status is not None:
             name, started, _args = _tool_status
             return f"• {name}  {time.monotonic() - started:.1f}s  Ctrl+C 停止"
+        if _thinking_status:
+            return _thinking_status
         return _stream_status
+
+
+# ---- TUI 下「思考行」的并发保护 ----
+# 思考行紧贴在输入行上方,靠「回到上一行、擦掉、重写」更新。别的线程往终端写一行
+# 之后,那一行就不再是我们的 —— 再回退重写会擦掉别人的话(子 agent 通报、后台命令
+# 结果都从别的线程来)。这里记一个序号,重写前对一眼。
+_write_lock = threading.RLock()
+_foreign_epoch = 0
+_prompt_exits = 0
+_write_local = threading.local()
+
+
+def _mark_foreign() -> None:
+    global _foreign_epoch
+    with _write_lock:
+        _foreign_epoch += 1
+
+
+def _foreign_epoch_now() -> int:
+    with _write_lock:
+        return _foreign_epoch
+
+
+def note_prompt_exit() -> None:
+    """输入行刚退出(回车提交、Ctrl+C、让出提示符都算)。
+
+    prompt_toolkit 退出时会把光标放到输入行**下面一行**,我们那行思考就多隔了一
+    行;这时再「回退一行」擦掉的是输入行的残影 —— 所以记一笔,下一次落笔改为
+    另起一行,之后就又能就地更新了。
+    """
+    global _prompt_exits
+    with _write_lock:
+        _prompt_exits += 1
+
+
+def _prompt_exits_now() -> int:
+    with _write_lock:
+        return _prompt_exits
+
+
+@contextmanager
+def _own_writes():
+    """思考行自己的一笔:标记来源,并和别人的写入**串行**。
+
+    检查和写入必须在同一段临界区里:先看一眼「没人插队」、再去排版、最后才真正
+    排进队列 —— 中间要是别人写了一行,回退一行就擦到他的输出上了。rich 的打印
+    不调用户代码,持锁时间就是一次字符串拼装。
+    """
+    _write_local.ours = True
+    try:
+        with _write_lock:
+            yield
+    finally:
+        _write_local.ours = False
+
+
+class _WriteGate:
+    """包在 TUI 的 stdout 外面,记下「我们之外的人写过没有」。
+
+    必须是 TUI 里 patch_stdout 代理的**外面一层**:rich 的 Console 每次打印都从
+    `sys.stdout` 现取文件对象,所以这一层能看见所有往终端的写入。思考行的就地重写
+    靠它判断自己是不是还贴着输入行。
+    """
+
+    def __init__(self, target) -> None:
+        self._target = target
+
+    def write(self, data: str) -> int:
+        with _write_lock:
+            if not getattr(_write_local, "ours", False):
+                _mark_foreign()      # RLock:思考行自己持锁时这里只是重入
+            return self._target.write(data)
+
+    def flush(self) -> None:
+        with _write_lock:
+            if not getattr(_write_local, "ours", False):
+                _mark_foreign()
+            return self._target.flush()
+
+    def __getattr__(self, name):
+        return getattr(self._target, name)
+
+
+def install_write_gate(stream):
+    """TUI 启动时把 `sys.stdout` 换成这一层(见 tui._stdout_to_prompt)。"""
+    return _WriteGate(stream)
 
 
 def clip(text: str, limit: int) -> tuple[str, int]:
@@ -428,3 +534,217 @@ class MarkdownStream:
                 self.console.print(Markdown(text))
             except Exception:  # noqa: BLE001
                 pass
+
+
+# ============================== 思考正文 ==============================
+
+# 思考行最多占多少列。留 2 列余量:写满最后一列会留下「待折行」状态,下一次回退
+# 重写就可能算错一行。
+_TUI_LINE_MARGIN = 2
+# 回到上一行、跳到行首、擦掉整行。**用 CSI 1G 而不是 \r**:rich 会把正文里的
+# 回车符吃掉(它按行切分文本),而 ESC 序列会原样写下去。
+_CURSOR_UP_CLEAR = "\x1b[1A\x1b[1G\x1b[2K"
+# 思考行的暗色斜体。自己带 ANSI:这张表不经过 rich 的 Console(见 _write)。
+_DIM_ITALIC = "\x1b[2;3m"
+_STYLE_RESET = "\x1b[0m"
+# 除 \t、\n 之外的控制字符(含 ESC)。思考正文里混进这些,光标会跑到别处去 ——
+# 我们按显示宽度算出来的折行位置就和屏幕对不上了。ESC 序列整段只删 ESC,剩下
+# 的 `[31m` 变成可见文字:难看一点,但不会把输入行擦掉。
+_CONTROL_CHARS = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
+
+
+def _display_safe(text: str) -> str:
+    """把会捣乱行宽/光标位置的字符换成普通字符。
+
+    思考正文偶尔会带 `\\r`、制表符或终端转义序列;`\\r` 会把已经画出去的内容原地
+    覆盖,制表符在 rich 的 `cell_len` 里算 0 列,ESC 序列会真的移动光标 —— 三者
+    都会让「折在第几列」和屏幕实际对不上。
+    """
+    text = text.replace("\r\n", "\n").replace("\r", "\n").replace("\t", "    ")
+    return _CONTROL_CHARS.sub("", text)
+
+
+def _split_display_line(text: str, limit: int) -> tuple[str | None, str]:
+    """切出一个显示行(不含换行),返回 (head, rest);切不出来时 head 为 None。
+
+    模型自己的换行优先。一行太长就**按显示宽度自己折** —— 不能指望终端自动折:
+    不换行的写入会被 patch_stdout 一直留在缓冲区,相关的那次重绘还会让 `你 >`
+    粘在这半行后面。CJK / emoji 按两列算(rich 的 cell_len),否则宽字符会把
+    折行位置算歪。
+    """
+    width = 0
+    for i, ch in enumerate(text):
+        if ch == "\n":
+            return text[:i], text[i + 1:]
+        w = cell_len(ch)
+        if width + w > limit:
+            return text[:i], text[i:]
+        width += w
+    return None, text
+
+
+class ReasoningStream:
+    """模型思考在屏幕上的输出。
+
+    逐行模式照旧:来一段打一段(暗色斜体),思考结束时补一个换行。
+
+    固定输入行模式(TUI)必须换一种写法。原来那套「`print(..., end="")` 逐字打」
+    在这里有两个毛病:
+      · patch_stdout 只在遇到换行时才把文字放出去;不带换行的写入会让
+        prompt_toolkit 把 `你 >` 直接画在半句话后面 —— 排版就乱了;
+      · 每一帧都触发一次整屏重绘,而两次重绘之间还固定睡 0.2 秒,看着一顿一顿。
+    所以 TUI 下改成**一行一行地长**:
+      · 每个显示行都以换行收尾,`你 >` 永远在自己那一行;
+      · 当前行用「回到上一行、擦掉、重写」就地更新,出字多快就刷多快;
+      · 按终端宽度自己折行(见 `_split_display_line`);
+      · 别的线程插进来一行之后不再回退重写(那行不是我们的,重写会擦掉别人的
+        话),改为另起一行接着写;
+      · 输入行退出时(回车提交 / Ctrl+C)光标会落到输入行下面一行,那一笔同样
+        改为另起一行,别擦掉输入行的残影。
+    """
+
+    def __init__(self, console, verbose: bool) -> None:
+        self.console = console
+        self.verbose = bool(verbose)
+        self.tui = _main_tui()
+        self.started = False
+        self.closed = False
+        self.chars = 0
+        self.line = ""        # 当前逻辑行里还没定稿的文字
+        self.shown = ""       # 当前逻辑行里已经显示出去的部分(断行时只补后面)
+        self.rewritable = False
+        self.epoch = 0
+        self.prompt_marks = _prompt_exits_now()
+        self.pending_cr = False   # 上一段以 \r 结尾:下一段开头的 \n 属于同一个 CRLF
+
+    # ---------------------------------------------------------------- 公共
+
+    def feed(self, delta: str) -> None:
+        if not delta:
+            return
+        if self.closed:
+            # 有的网关会在正文之后又冒出一段思考。原来会重开一个「* 思考」块;
+            # 别因为 finish 过就把它静默吞掉。
+            self.closed = False
+            self.started = False
+            self.line = self.shown = ""
+            self.rewritable = False
+            self.prompt_marks = _prompt_exits_now()
+        self.chars += len(delta)
+        self._start()
+        if not self.tui:
+            if self.verbose:
+                # 思考文本可能含 [ ] 之类的字符,关掉 markup/highlight,原样输出
+                self.console.print(delta, style="dim italic", end="", markup=False,
+                                   highlight=False, soft_wrap=True)
+            return
+        # 右侧状态先动:就算这一行还没写满,用户也能看到「思考中… N 字」在涨。
+        set_thinking_status(self.chars)
+        if not self.verbose:
+            return
+        if self.pending_cr:
+            # 上一段以 \r 结尾,这一段以 \n 开头:它们是同一个 CRLF,别拆成两个换行。
+            self.pending_cr = False
+            if delta.startswith("\n"):
+                delta = delta[1:]
+                if not delta:
+                    return
+        self.pending_cr = delta.endswith("\r")
+        self.line += _display_safe(delta)
+        while True:
+            head, rest = _split_display_line(self.line, self._limit())
+            if head is None:
+                break
+            self.line = rest
+            self._paint(head)
+            # 这一行已经定稿:下一条逻辑行还没在屏幕上出现过。
+            self.shown = ""
+            self.rewritable = False
+        if self.line:
+            self._paint(self.line)
+
+    def finish(self) -> None:
+        """收尾:把最后半行补上换行,清掉状态栏。可以重复调用。"""
+        if self.closed:
+            return
+        self.closed = True
+        if self.tui:
+            clear_thinking_status()
+            # 已经画出去的行本来就以换行收尾;只有上次没画成(比如 Markdown 解析
+            # 抛了)才需要再补一次。
+            if self.verbose and self.started and self.line != self.shown:
+                self._paint(self.line)
+            self.line = self.shown = ""
+            self.pending_cr = False
+            return
+        if self.started:
+            self.console.print()          # 思考区结束,换行
+
+    # ---------------------------------------------------------------- 内部
+
+    def _start(self) -> None:
+        if self.started:
+            return
+        self.started = True
+        if self.verbose:
+            self.console.print("* 思考", style="dim", markup=False)
+        elif self.tui:
+            # TUI 下这行也要以换行收尾,否则 `你 >` 会贴在它后面。
+            self.console.print("* 思考中...", style="dim", markup=False)
+        else:
+            # 逐行模式:只留一行提示,由 finish 补换行。
+            self.console.print("* 思考中...", style="dim", markup=False, end="")
+
+    def _limit(self) -> int:
+        width = getattr(self.console, "width", 0) or 80
+        return max(12, int(width) - _TUI_LINE_MARGIN)
+
+    def _paint(self, text: str) -> None:
+        """把「我们那一行」画成 text —— 整行内容,以换行收尾。
+
+        能重写就回到上一行擦掉重写,光标不离开输入行原来的位置;不能重写(上面
+        那行不是我们的、或者这一行还没显示过)就只补上还没显示的部分,另起一行
+        继续。**宁可多一个断行,也不能擦掉别人的话。**
+        """
+        try:
+            # 决定「能不能回退重写」和真正写下去必须是一步(见 _own_writes)。
+            with _own_writes():
+                marks = _prompt_exits_now()
+                if (self.rewritable and marks == self.prompt_marks
+                        and _foreign_epoch_now() == self.epoch):
+                    body = _CURSOR_UP_CLEAR + text + "\n"
+                elif text.startswith(self.shown):
+                    tail = text[len(self.shown):]
+                    if not tail:
+                        if self.shown:
+                            # 这一行屏幕上已经完整了(输入行/别的线程插队之后,
+                            # 只是补了个换行);再写一个换行只会多出一个空行。
+                            return
+                        body = "\n"      # 模型自己要的空行,照常落一行
+                    else:
+                        body = tail + "\n"
+                else:
+                    body = text + "\n"   # 兜底:对不上就整行重打,宁可重复不能丢字
+                self._write(body)
+                self.epoch = _foreign_epoch_now()
+                self.prompt_marks = marks
+        except Exception:  # noqa: BLE001 - 画不出来不该影响正文
+            return
+        self.shown = text
+        self.rewritable = True
+
+    def _write(self, body: str) -> None:
+        """把一行直接写进终端,**不经过 rich 的 Console**。
+
+        不能用 `console.print`:它要先拿 Console 自己的锁,而别的线程的
+        `console.print` 是「先 Console 锁、再 `_WriteGate` 里的 `_write_lock`」——
+        和这里「先 `_write_lock`、再 Console 锁」正好反过来,两边同时发生就死锁
+        (卡死的还是 UI 线程,连 Ctrl+C 都进不来)。样式自己带 ANSI。
+        """
+        file = self.console.file
+        text = body
+        if getattr(self.console, "color_system", None) and not getattr(
+                self.console, "no_color", False):
+            text = _DIM_ITALIC + body + _STYLE_RESET
+        file.write(text)
+        file.flush()

@@ -300,7 +300,9 @@ def prethink(user_input: str, messages: list[dict]) -> str:
 def stream_model(messages: list[dict]) -> tuple[str, list[dict], str]:
     """流式调用模型:实时显示思考(reasoning_content),返回 (正文, tool_calls, 思考文本)。
 
-    - 模型有思考就逐字显示(暗色斜体),没有就自然跳过 —— 自适应,无需开关。
+    - 模型有思考就显示(暗色斜体),没有就自然跳过 —— 自适应,无需开关。
+      固定输入行模式下由 ui.ReasoningStream 在输入行上方逐行就地刷新:每个写入都
+      以换行收尾,`你 >` 不会被粘到半句话后面。
     - 思考文本会**随 assistant 消息回传**(见 run())。DeepSeek V4 规则:请求携带 tools 时,
       历史所有轮的 reasoning_content 必须完整回传,否则 API 返回 400;
       (旧模型如 deepseek-reasoner 规则相反、不该回传 —— 将来若换非 DeepSeek 提供方需注意区分。)
@@ -312,15 +314,11 @@ def stream_model(messages: list[dict]) -> tuple[str, list[dict], str]:
     content_parts: list[str] = []
     reason_parts: list[str] = []
     tool_slots: dict[int, dict] = {}   # index -> {"id","type","function":{"name","arguments"}}
-    reasoning_open = False             # 思考区已开始且尚未闭合(还没换行)
     console = ctx.out()
     md = ui.MarkdownStream(console)
-
-    def _close_reasoning() -> None:
-        nonlocal reasoning_open
-        if reasoning_open:
-            console.print()              # 思考结束,换行
-            reasoning_open = False
+    # 思考正文的屏幕输出单独一层:逐行模式下逐字打,固定输入行模式下逐行就地重写
+    # (直接 end="" 会把 `你 >` 粘在半句话后面,见 ui.ReasoningStream)。
+    reason = ui.ReasoningStream(console, verbose=REASONING_VERBOSE)
 
     want_title, title_sid = _title_request()
     request = {
@@ -361,19 +359,9 @@ def stream_model(messages: list[dict]) -> tuple[str, list[dict], str]:
             rc = _reasoning_of(delta)
             if rc:
                 reason_parts.append(rc)
-                if not reasoning_open:
-                    if REASONING_VERBOSE:
-                        console.print("* 思考", style="dim", markup=False)
-                    else:
-                        # 只留一行提示;不换行,由 _close_reasoning 在思考结束时收尾
-                        console.print("* 思考中...", style="dim", markup=False, end="")
-                    reasoning_open = True
-                if REASONING_VERBOSE:
-                    # 思考文本可能含 [ ] 之类的字符,关掉 markup/highlight,原样输出
-                    console.print(rc, style="dim italic", end="", markup=False,
-                                  highlight=False, soft_wrap=True)
+                reason.feed(rc)
             if delta.content:
-                _close_reasoning()
+                reason.finish()
                 content_parts.append(delta.content)
                 md.feed(delta.content)
             for tcd in (delta.tool_calls or []):
@@ -402,11 +390,11 @@ def stream_model(messages: list[dict]) -> tuple[str, list[dict], str]:
         # 中途被打断/网络断:把已经收到的正文留在屏幕上,再把中断原样交上去。
         # 不这么做的话,用户看到的是 live 区消失、正文一个字都不剩。
         try:
-            _close_reasoning()
+            reason.finish()
         finally:
             md.abort()          # 换行失败也要收掉 Live(光标/重定向不能泄漏)
         raise
-    _close_reasoning()
+    reason.finish()
     md.finish()
 
     # 流正常跑完还没拿到标题,才算「这次要过了」:服务器没给(拒答/网关不认这个字段)

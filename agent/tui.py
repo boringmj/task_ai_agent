@@ -16,7 +16,10 @@ Ctrl+C 不再靠主线程抛 `KeyboardInterrupt`(工作线程收不到),改成 U
   · rich 的 `Live` 在这里让位给输入行右侧的状态(`ui.TUI_ACTIVE`),否则两套光标
     控制会互相擦;
   · 正文不再边到边画(那需要 Live),但每收到一段会更新右侧状态的字数;完整正文在
-    轮末由 cli 一次性渲染。
+    轮末由 cli 一次性渲染;
+  · 思考正文走 `ui.ReasoningStream`:在输入行上方的同一行里就地刷新,每次都带
+    换行,`你 >` 不会被粘到半句话后面。这里再把 patch_stdout 的重绘间隔从 0.2 秒
+    压到 0.1 秒 —— 不然每秒最多 5 帧,逐字到达的思考看着一顿一顿。
 """
 from __future__ import annotations
 
@@ -26,6 +29,7 @@ import signal
 import sys
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 
 from . import cli, ctx, tasks, ui
@@ -239,6 +243,41 @@ def _enter_bindings(tui=None):
     return kb
 
 
+def _flush_seconds() -> float:
+    """两次重绘之间至少隔多久,默认 0.1 秒(每秒最多 10 帧)。
+
+    `patch_stdout()` 内部就是 `StdoutProxy(raw=True)`,但它的
+    `sleep_between_writes`(默认 0.2 秒)不开放 —— 一个批次写完后先睡 0.2 秒
+    再接下一批,也就是**每秒最多重绘 5 次**。逐字到达的思考在这点刷新率下看着
+    就是一顿一顿的;其实每次重绘只差一行字,0.1 秒一帧跟得上出字速度,也便宜。
+    老机器/慢终端嫌重绘贵,就把 `AGENT_TUI_FLUSH` 调大。
+    """
+    raw = os.environ.get("AGENT_TUI_FLUSH")
+    if raw is None:
+        return 0.1
+    try:
+        # 上限别卡得太死:慢终端上就是想「少刷几次」。
+        return max(0.0, min(5.0, float(raw)))
+    except (TypeError, ValueError):
+        return 0.1
+
+
+@contextmanager
+def _stdout_to_prompt(every: float | None = None):
+    """把 stdout 挪到输入行上方,重绘间隔见 `_flush_seconds`。"""
+    from prompt_toolkit.patch_stdout import StdoutProxy
+
+    every = _flush_seconds() if every is None else every
+    proxy = StdoutProxy(raw=True, sleep_between_writes=every)
+    with proxy:
+        out, err = sys.stdout, sys.stderr
+        sys.stdout = sys.stderr = proxy
+        try:
+            yield proxy
+        finally:
+            sys.stdout, sys.stderr = out, err
+
+
 class TUI:
     """主线程:输入框 + 后台一轮。所有 prompt_toolkit 对象只在主线程用。"""
 
@@ -256,7 +295,6 @@ class TUI:
     def run(self) -> None:
         from prompt_toolkit import PromptSession
         from prompt_toolkit.history import InMemoryHistory
-        from prompt_toolkit.patch_stdout import patch_stdout
 
         # 启动期 agent.py 把 SIGINT 设成了忽略;这里把中断还给交互层。
         # prompt_toolkit 在 prompt 期间会自己接 Ctrl+C(见下面的 KeyboardInterrupt)。
@@ -290,38 +328,51 @@ class TUI:
 
             # **整个会话期间都代理 stdout**(不只是 prompt 那一刻)—— 工作线程的输出
             # 可能正好落在两次 prompt 之间;那时没有 app,代理会直接写,也不会冲掉输入行。
-            with patch_stdout(raw=True):
-                while not self.exit:
-                    try:
-                        self._drain()
-                        if self.exit:
-                            break
-                        self._run_pending_commands()
-                        if self.exit:
-                            break
-                        req = self._take_confirm()
-                        if req is not None:
-                            self._ask_confirm(req)
+            with _stdout_to_prompt() as proxy:
+                # 思考行要就地重写,得知道「上面那行还是不是我们的」;这一层记下
+                # 别的线程往终端写没写过(见 ui._WriteGate)。
+                saved_out, saved_err = sys.stdout, sys.stderr
+                sys.stdout = sys.stderr = ui.install_write_gate(proxy)
+                try:
+                    while not self.exit:
+                        try:
+                            self._drain()
+                            if self.exit:
+                                break
+                            self._run_pending_commands()
+                            if self.exit:
+                                break
+                            req = self._take_confirm()
+                            if req is not None:
+                                self._ask_confirm(req)
+                                continue
+                            if self._start_pending_input():
+                                continue
+                            if self._start_idle_work():
+                                continue
+                            try:
+                                text = self.session.prompt(
+                                    self._prompt(),
+                                    pre_run=self._pre_run,
+                                )
+                            finally:
+                                # 退出时 prompt_toolkit 把光标放到了输入行下面一行;
+                                # 思考行得知道这件事(见 ui.note_prompt_exit)。
+                                ui.note_prompt_exit()
+                        except KeyboardInterrupt:
+                            self._on_interrupt()
                             continue
-                        if self._start_pending_input():
+                        except EOFError:
+                            # 控制台上 Ctrl+D 只是"想退出输入";退出仍然只认 /exit。
+                            cli.console.print("(退出用 /exit)", style="dim")
                             continue
-                        if self._start_idle_work():
+                        if text is _TUI_IDLE:
+                            # 后台监视器让出的提示符:回去处理唤醒原因,这**不是**输入。
                             continue
-                        text = self.session.prompt(
-                            self._prompt(),
-                            pre_run=self._pre_run,
-                        )
-                    except KeyboardInterrupt:
-                        self._on_interrupt()
-                        continue
-                    except EOFError:
-                        # 控制台上 Ctrl+D 只是"想退出输入";退出仍然只认 /exit。
-                        cli.console.print("(退出用 /exit)", style="dim")
-                        continue
-                    if text is _TUI_IDLE:
-                        # 后台监视器让出的提示符:回去处理唤醒原因,这**不是**输入。
-                        continue
-                    self._submit(text)
+                        self._submit(text)
+                finally:
+                    # 就算 _stdout_to_prompt 是被替掉的(测试),也要把 stdout 还回去。
+                    sys.stdout, sys.stderr = saved_out, saved_err
         finally:
             self._shutdown()
 
@@ -560,11 +611,14 @@ class TUI:
         try:
             while not req.done.is_set() and not self.exit:
                 try:
-                    text = self.session.prompt(
-                        FormattedText([("class:prompt", "确认[y/n] > ")]),
-                        pre_run=lambda: self._pre_confirm(req),
-                        rprompt=self._rprompt,
-                    )
+                    try:
+                        text = self.session.prompt(
+                            FormattedText([("class:prompt", "确认[y/n] > ")]),
+                            pre_run=lambda: self._pre_confirm(req),
+                            rprompt=self._rprompt,
+                        )
+                    finally:
+                        ui.note_prompt_exit()
                 except KeyboardInterrupt:
                     req.answer = False
                     req.expired = True
