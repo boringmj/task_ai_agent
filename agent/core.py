@@ -97,8 +97,15 @@ else:
 TITLE_FALLBACK = _title_switch not in ("0", "false", "off", "no", "否")
 # 模型支持的上下文窗口大小
 MAX_CONTEXT_TOKENS = int(os.environ.get("MAX_CONTEXT_TOKENS", "128000"))
-# 自动压缩阈值大小百分比
-AUTO_COMPACT_RATIO = float(os.environ.get("AUTO_COMPACT_RATIO", "0.9"))
+# 自动压缩阈值。**别贴到 1.0**:压缩请求自己也要占位置(指令、tools、摘要输出),
+# 留一成左右余量,才不会出现「该压了,但压缩请求自己超限」。
+AUTO_COMPACT_RATIO = float(os.environ.get("AUTO_COMPACT_RATIO", "0.8"))
+# 单条工具结果进上下文的字符上限。默认按窗口的 ~12% 字符算 —— 中文最坏是 1 字 1 token,
+# 所以这也是 ~12% token;ASCII 只占 3% 左右。至少 8000;设 0 = 不截断。
+# **这一条是硬护栏**:一条结果自己就比窗口大的话,之后连压缩请求都塞不下,只能 /new。
+_TOOL_RESULT_ENV = os.environ.get("TOOL_RESULT_MAX_CHARS", "").strip()
+TOOL_RESULT_MAX_CHARS = (int(_TOOL_RESULT_ENV) if _TOOL_RESULT_ENV
+                         else max(8000, int(MAX_CONTEXT_TOKENS * 0.12)))
 # 单轮会话中模型与工具之间往返的最大轮数
 MAX_STEPS = int(os.environ.get("MAX_STEPS", "50"))
 # 启动恢复会话时,把最近几条对话回显出来(0 = 不回显,只看"N 条消息");
@@ -377,6 +384,24 @@ def clip_text(text: str, limit: int) -> str:
     if limit <= 0 or len(text) <= limit:
         return text
     return f"{text[:limit]}\n…(输出过长已截断;另有 {len(text) - limit} 字未显示)"
+
+
+def cap_tool_result(text):
+    """把一条工具结果压到单条上限之内 —— **在它进历史之前**。
+
+    工具自己的上限管不住所有来源(抓网页、读大文件),而一条超限结果进了历史之后,
+    压缩请求带着它一样会超窗口,那时没有任何本地办法能把它「变回合法请求」。
+    所以这里按字符截断并明说藏了多少,让模型改用分段读取/更精确的查询。
+    """
+    if not isinstance(text, str) or TOOL_RESULT_MAX_CHARS <= 0:
+        return text
+    if len(text) <= TOOL_RESULT_MAX_CHARS:
+        return text
+    hidden = len(text) - TOOL_RESULT_MAX_CHARS
+    return (text[:TOOL_RESULT_MAX_CHARS]
+            + f"\n\n…(这条结果共 {len(text):,} 字,超过单条上限 "
+              f"{TOOL_RESULT_MAX_CHARS:,};另有 {hidden:,} 字没有放进上下文。"
+              "需要完整内容请分段读取、缩小查询范围或重新查询。)")
 
 
 def _assert_public_url(url: str) -> None:

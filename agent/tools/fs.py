@@ -11,6 +11,7 @@ from .. import markdown as md
 from ..core import (
     MAX_WRITE_BYTES,
     ROOT,
+    TOOL_RESULT_MAX_CHARS,
     is_system_dir,
     safe_path,
     _rel,
@@ -20,8 +21,17 @@ from ..core import (
 # ---- fs 工具专属配置(环境变量名不变,仍可在 .env 覆盖)----
 # `list_files` 单次返回的条目数上限(含文件与子目录),避免超大目录撑爆上下文
 FS_MAX_ENTRIES = int(os.environ.get("MAX_ENTRIES", "200"))
-# 护栏:read_file 单次返回的字符上限。超出会明确提示(不再静默截断),让模型改用行区间读
-FS_MAX_READ_CHARS = int(os.environ.get("MAX_READ_CHARS", str(3 * 1024 * 1024)))
+# 护栏:read_file 单次返回的字符上限。超出会明确提示(不再静默截断),让模型改用行区间读。
+# 默认跟「单条工具结果上限」走(见 core.TOOL_RESULT_MAX_CHARS);中央闸门开着时,
+# 显式设 MAX_READ_CHARS 也只能调小 —— 调大没有意义,进历史前还有一道统一闸门。
+_explicit_read = int(os.environ.get("MAX_READ_CHARS", "0") or 0)
+if TOOL_RESULT_MAX_CHARS > 0:
+    # 显式值只能把上限调得更小 —— 调大没有意义,进历史前还有一道统一闸门。
+    FS_MAX_READ_CHARS = (min(_explicit_read, TOOL_RESULT_MAX_CHARS)
+                         if _explicit_read > 0 else TOOL_RESULT_MAX_CHARS)
+else:
+    # 中央闸门被关掉了(TOOL_RESULT_MAX_CHARS=0):沿用老的 3MB,或用户显式值。
+    FS_MAX_READ_CHARS = _explicit_read or 3 * 1024 * 1024
 # 一次 read_file 最多读几个文件。允许多文件是为了省调用次数(每多一次调用,模型就要重读
 # 一遍整个历史),但一次塞太多同样撑上下文、模型也读不过来 —— 20 是够用又不失控的量级。
 FS_MAX_READ_FILES = int(os.environ.get("MAX_READ_FILES", "20"))
@@ -105,10 +115,11 @@ def _read_one(path: str, with_line_numbers: bool, start_line: int | None,
     else:
         body = "\n".join(selected)
     if len(body) > FS_MAX_READ_CHARS:
-        body = body[:FS_MAX_READ_CHARS] + (
-            f"\n\n…(内容过长,只返回前 {FS_MAX_READ_CHARS} 个字符;"
-            f"请用 start_line/end_line 分段读)"
-        )
+        # 把说明也算进上限里 —— 否则 append 完又超一点,进历史前会被中央闸门再切一刀,
+        # 把这句「该用行区间」的提示正好切掉。
+        note = (f"\n\n…(内容过长,只返回前 {FS_MAX_READ_CHARS} 个字符;"
+                f"请用 start_line/end_line 分段读)")
+        body = body[:max(0, FS_MAX_READ_CHARS - len(note))] + note
     if (lo, hi) != (1, total):
         body += f"\n\n…(本次为第 {lo}-{hi} 行,文件共 {total} 行)"
     return body
@@ -117,7 +128,7 @@ def _read_one(path: str, with_line_numbers: bool, start_line: int | None,
 @tool(
     agents=("main", "sub"),
     touches=(("path", "read"),),
-    description="读取文本文件的内容,**一次可以读多个**(单次最多返回 3145728 个字符,超出会明确提示截断)。"
+    description=f"读取文本文件的内容,**一次可以读多个**(单次最多返回 {FS_MAX_READ_CHARS:,} 个字符,超出会明确提示截断)。"
                 "会自动识别编码,GBK 等中文编码的文件也能读。只能读取工作区内的文件。"
                 "**path 可以给数组**,一次读几个相关文件 —— 每多一次工具调用,模型就要重读一遍"
                 "整个历史,省一次调用就是省一份上下文。一次最多 20 个文件。"
@@ -177,10 +188,9 @@ def read_file(path, with_line_numbers: bool = False,
 
     out = parts[0] if single else "\n\n".join(parts)
     if len(out) > FS_MAX_READ_CHARS:
-        out = out[:FS_MAX_READ_CHARS] + (
-            f"\n\n…(内容过长,只返回前 {FS_MAX_READ_CHARS} 个字符;"
-            f"请减少文件数,或用 start_line/end_line 分段读)"
-        )
+        note = (f"\n\n…(内容过长,只返回前 {FS_MAX_READ_CHARS} 个字符;"
+                f"请减少文件数,或用 start_line/end_line 分段读)")
+        out = out[:max(0, FS_MAX_READ_CHARS - len(note))] + note
     return out
 
 

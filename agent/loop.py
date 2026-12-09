@@ -1,12 +1,14 @@
 from __future__ import annotations
 
-from . import ctx, prompts, snapshot, ui
+from . import compaction, ctx, prompts, snapshot, ui
 from .core import (
     AUTO_COMPACT_RATIO,
+    MAX_CONTEXT_TOKENS,
     MAX_STEPS,
     MODEL,
     PRETHINK,
     PRETHINK_VERBOSE,
+    cap_tool_result,
     client,
 )
 from .llm import stream_model, context_ratio, begin_turn, session_headers, prethink
@@ -14,12 +16,29 @@ from .tools.media import inject_pending_images
 from .tools.net import reset_turn_searches
 from .tools.registry import TOOLS, dispatch, dispatch_interruptibly, is_long_running
 
+_TOOLS_TOKENS: int | None = None
+
+
+def _tool_schema_tokens() -> int:
+    """工具 schema 自己占多少 —— 算预算时必须扣掉,否则压缩请求会「看起来没超」。"""
+    global _TOOLS_TOKENS
+    if _TOOLS_TOKENS is None:
+        _TOOLS_TOKENS = compaction.estimate_payload(TOOLS)
+    return _TOOLS_TOKENS
+
+
 def compact(messages: list[dict], keep_recent: int = 0) -> str:
     """把较早的对话压成一段摘要、替换掉那段历史 —— 释放上下文。
 
-    省 token 的关键:压缩请求**直接在原对话后面追一条指令**(而不是另起一个新请求),
-    并带上同一套 tools —— 这样请求前缀与刚才的对话一致,能命中 DeepSeek 的前缀缓存;
-    否则整段历史都要当新输入重新计费(实测:带 tools 命中 6912 tokens,不带则 0)。
+    **先收缩,再摘要。** 摘要请求本身也可能超窗口(历史里有一条超大工具结果时必超),
+    所以先把喂给它的历史按 token 预算确定性压到窗口以内;这一层不调模型、不会失败。
+    模型摘要失败时用规则摘要接手 —— 压缩的目标是「让会话能继续」,不是「必须调通一次
+    模型」,不能把用户卡在 /new 前。
+
+    省 token 的关键:历史还宽裕时带同一套 tools,前缀与刚才的对话一致,能命中 DeepSeek
+    的前缀缓存(实测:带 tools 命中 6912 tokens,不带则 0)。收缩过的历史已经紧张,
+    这时反而要**去掉 tools**,既省 schema 也免得它跑去调工具。
+
     keep_recent > 0 时尾部保留若干条消息不动(自动压缩用,免得把刚拿到的工具结果压掉)。
     """
     head_start = 0
@@ -32,27 +51,74 @@ def compact(messages: list[dict], keep_recent: int = 0) -> str:
             cut -= 1                         # 往前挪到 user 消息,别把 assistant/tool 配对拆开
     head, tail = messages[head_start:cut], messages[cut:]
     if len(head) < 2:
+        if keep_recent > 0:
+            # **只有一轮对话时,keep_recent 会把 head 削空。** 自动压缩不能因此放弃 ——
+            # 那就退一步压全部,否则超窗的请求永远等不到压缩。
+            return compact(messages, keep_recent=0)
         return "对话过短, 无法压缩。"
 
-    req = head + [{"role": "user", "content": prompts.load("compact_instruction")}]
-    try:
+    instruction = prompts.load("compact_instruction")
+    instruction_tokens = compaction.estimate_messages(
+        [{"role": "user", "content": instruction}])
+    # 预算 = 窗口 - 预留 - 指令。**先算预算再决定喂多少**,顺序反了的话压缩请求自己
+    # 就可能超限。工具 schema 不在这里扣,它只在真的带 tools 时由下面单独检查。
+    if MAX_CONTEXT_TOKENS <= 0:
+        budget = 10 ** 9                     # 没配上限 = 不收缩
+    else:
+        budget = max(2000, MAX_CONTEXT_TOKENS
+                     - compaction.COMPACT_RESERVE_TOKENS - instruction_tokens)
+    bounded, shrunk = compaction.shrink(
+        head, budget, keep_recent=max(compaction.KEEP_RECENT, keep_recent))
+    req = bounded + [{"role": "user", "content": instruction}]
+
+    # 带 tools 的条件:历史本来就得下(没收缩),并且加上 schema 仍留有余量。
+    # 收缩过 = 已经到窗口边缘:不带 tools,既省 schema 也避免它跑去调工具。
+    room = (MAX_CONTEXT_TOKENS <= 0
+            or compaction.estimate_messages(req) + _tool_schema_tokens()
+            <= MAX_CONTEXT_TOKENS * 0.95)
+    use_tools = (not shrunk) and room
+
+    def ask(with_tools: bool) -> str:
         # **这里不套 REQUEST_TIMEOUT。** 压缩是非流式调用,那个值在流式下是「多久
-        # 没收到数据算断」,在这里会变成整次请求的硬上限 —— 上下文快满时预填 + 生成
-        # 摘要很容易超过 120 秒,套上去反而让自动压缩失败。留给 SDK 默认(600 秒)。
+        # 没收到数据算断」,在这里会变成整次请求的硬上限 —— 大上下文压缩很容易被
+        # 120 秒切断。留给 SDK 默认(600 秒)。
+        kwargs = {"tools": TOOLS} if with_tools else {}
         resp = client.chat.completions.create(
-            model=MODEL, messages=req, tools=TOOLS,
+            model=MODEL, messages=req,
+            max_tokens=compaction.COMPACT_MAX_TOKENS,
             extra_headers=session_headers(),     # 压缩也是同一段会话里的请求
+            **kwargs,
         )
-        summary = (resp.choices[0].message.content or "").strip()
-        if not summary:                      # 模型跑去调工具了 —— 退一步,不带 tools 再试一次
-            resp = client.chat.completions.create(
-                model=MODEL, messages=req, extra_headers=session_headers(),
-            )
-            summary = (resp.choices[0].message.content or "").strip()
+        return (resp.choices[0].message.content or "").strip()
+
+    summary = ""
+    error = ""
+    try:
+        summary = ask(use_tools)
+        if not summary and use_tools:        # 模型跑去调工具了 —— 退一步,不带 tools 再试一次
+            summary = ask(False)
     except Exception as exc:  # noqa: BLE001
-        return f"压缩失败:{type(exc).__name__}: {exc}"
+        error = f"{type(exc).__name__}: {exc}"
+        if use_tools:                        # 带 tools 失败也不代表这次请求没救
+            try:
+                summary = ask(False)
+                error = ""
+            except Exception as exc2:  # noqa: BLE001
+                error = f"{type(exc2).__name__}: {exc2}"
+
+    used_fallback = False
     if not summary:
-        return "压缩失败: 模型没有返回摘要。"
+        if not error:
+            error = "模型没有返回文本"
+        # **只在历史确实被收缩过(或错误明说 context)时才动历史。** 一次临时的
+        # 503/限流不该把一整场对话换成有损摘要 —— 那种情况原样留着,下次还能再压。
+        if shrunk or "context" in error.lower():
+            # 历史已经收缩到窗口以内,规则摘要一定写得出来;保留原历史只会让下一轮
+            # 再失败一次,把用户逼到 /new。
+            summary = "（模型摘要不可用,以下按规则生成）\n" + compaction.digest(bounded)
+            used_fallback = True
+        else:
+            return f"压缩失败:{error}。历史没有改动,可以稍后重试。"
 
     # 以 user 身份进对话,但**打上系统前缀** —— 否则重放时屏幕上会冒出一行
     # "你 > (以上对话已压缩…",像是用户自己说了这句话(见 session.SYSTEM_TAG)。
@@ -60,7 +126,12 @@ def compact(messages: list[dict], keep_recent: int = 0) -> str:
         "role": "user",
         "content": session_tag() + " " + prompts.load("compact_summary", summary=summary),
     }] + tail
-    return f"已压缩上下文: {len(head)} 条消息 → 1 条摘要({len(summary)} 字)"
+    note = f"已压缩上下文: {len(head)} 条消息 → 1 条摘要({len(summary)} 字)"
+    if shrunk:
+        note += ";摘要前已裁掉旧工具输出或超长消息"
+    if used_fallback:
+        note += f";模型摘要失败({error}),已用规则摘要兜底"
+    return note
 
 
 def session_tag() -> str:
@@ -377,8 +448,13 @@ def _run_turn(user_input: str | None, messages: list[dict], max_steps: int | Non
         _take_pending(messages)
         _take_input(messages)
 
-        # 上下文快满了就先压缩(工具调用过程中也照做),免得下一次请求超限;每轮最多压一次
-        if not auto_compressed and context_ratio() >= AUTO_COMPACT_RATIO:
+        # 上下文快满了就先压缩(工具调用过程中也照做),免得下一次请求超限;每轮最多压一次。
+        # **两个判据都要**:usage 是上一次请求的真实值,但它看不到「上一次请求之后又塞进来
+        # 的几条大工具结果」;本地估算正好补上这个空档(宁可多压一次,也别让请求 400)。
+        if not auto_compressed and (
+                context_ratio() >= AUTO_COMPACT_RATIO
+                or (MAX_CONTEXT_TOKENS > 0
+                    and compaction.estimate_messages(messages) >= MAX_CONTEXT_TOKENS * 0.95)):
             auto_compressed = True
             note = compact(messages, keep_recent=2)
             _persist_rewrite(messages)      # 历史被换掉了,只能整体重写
@@ -430,6 +506,10 @@ def _run_turn(user_input: str | None, messages: list[dict], max_steps: int | Non
                 result = (dispatch_interruptibly(fname, fargs) if is_long_running(fname)
                           else dispatch(fname, fargs))
                 progress.result = result
+            # **进历史前先限长。** 单条结果如果自己就比窗口大,后面没有任何压缩能救 ——
+            # 压缩请求带着它一样超限。工具自己的上限管不住所有来源(比如抓网页),
+            # 这里是最后一道统一闸门。
+            result = cap_tool_result(result)
             messages.append(
                 {
                     "role": "tool",
