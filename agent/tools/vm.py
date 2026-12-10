@@ -70,13 +70,11 @@ def _qemu_pid_file(sid: str) -> Path:
 VM_VMSERVER_PORT = 40000                            # vmserver 在 guest 内监听的端口(固定)
 VM_CMD_TIMEOUT = int(os.environ.get("VM_CMD_TIMEOUT", "60"))     # vm_run 默认额度(秒)
 # 长任务额度。这个数**不是**"一条命令最多能跑多久"的期望值,而是"用户可以等多久不被吓到"
-# 的期望值 —— 额度多长,用户就可能对着一个毫无反应的终端坐多久,原因有两条:
+# 的期望值 —— 额度多长,用户就可能对着一个毫无反应的终端坐多久。原因:
 #
-#   1. 主线程整段阻塞在这个 socket 读里,期间**按 Ctrl+C 没有任何反应**。实测:真控制台
-#      Ctrl+C 投递给了进程,但 Windows 上没有 POSIX 的 EINTR 去打断 select/recv,而
-#      KeyboardInterrupt 只在主线程**回到 Python 字节码**时才抛得出来 —— 阻塞的 C 调用
-#      中途不检查,异常就困在里面(连按两次也不会强制退出,同样实测过)。
-#   2. 命令的输出是一整块在结束时才返回的(vmserver 收完才 respond),中途一个字都没有。
+#   1. 命令的输出是一整块在结束时才返回的(vmserver 收完才 respond),中途一个字都没有。
+#   2. 等的时候虽然 Ctrl+C 现在能及时落地(见下面的 `_recv_line`:每 0.5 秒查一次
+#      取消),但**只是宿主不等了** —— guest 里那条命令仍在跑,看不到进度、也停不下来。
 #
 # 所以原来那个 3 小时是错的:真需要跑几十分钟的活应该丢后台 + 轮询日志,而不是让人干等
 # —— 那才是这套机制该用的地方(见 vm_run 的工具说明)。同时这仍是**唯一**的回收机制
@@ -452,6 +450,86 @@ def session_reset_hint() -> str:
             "写进去的文件都还在。想连它一起清掉,用 /vmreset。")
 
 
+# ---- socket 读的轮询 ----
+# **这里是 Ctrl+C 能不能落地的关键。** vmserver 要等命令跑完才回一行 JSON,原来用
+# `makefile().readline()` 会一直阻塞到那一刻(长任务就是几百秒);Windows 上 SIGINT
+# 只在回到 Python 字节码时才抛出,所以按多久都没反应。TUI 下更直接:Ctrl+C 是跨线程
+# 置 cancel_event,必须由这里主动查。
+#
+# 只把 socket 超时调短也不够:那只是把一次长等拆成多次,每次照样要回到字节码 ——
+# 所以循环里每轮都查一次取消,顺便把超时做成总时限。
+_POLL = 0.5
+
+
+def _cancelled() -> bool:
+    from .. import ctx as agent_ctx
+    return agent_ctx.cancel_requested()
+
+
+def _recv_line(sock, timeout: float, respect_cancel: bool = True) -> tuple[bytes, bytes]:
+    """读一行(换行结束),每 `_POLL` 秒检查一次取消与总超时。
+
+    返回 **(到换行为止的字节, 同一批里多读到的剩余字节)**。剩余字节必须交回调用方:
+    vmserver 先连上 guest 服务再回 ack,像 SSH 的 banner 可能和 ack 挤在同一次 recv
+    里 —— 直接丢掉它,连上来的那一刻 banner 就没了,会话立刻坏掉。
+
+    对端没给换行就断开时,返回已收到的内容,交给调用方解析失败。
+    超过 `timeout` 秒抛 TimeoutError。
+    `respect_cancel=False` 给清尾用(退出前刷盘不能被挂起的 Ctrl+C 打断)。
+    """
+    deadline = time.monotonic() + timeout
+    buf = bytearray()
+    while True:
+        if respect_cancel and _cancelled():
+            raise KeyboardInterrupt
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError(f"等了 {timeout:.0f} 秒仍没有响应")
+        sock.settimeout(min(_POLL, remaining))
+        try:
+            chunk = sock.recv(8192)
+        except socket.timeout:
+            continue
+        if not chunk:
+            break
+        buf += chunk
+        if b"\n" in chunk:
+            break
+    data = bytes(buf)
+    cut = data.find(b"\n")
+    if cut < 0:
+        return data, b""
+    return data[:cut + 1], data[cut + 1:]
+
+
+def _recv_all(sock, idle_timeout: float, limit: int,
+              prefix: bytes = b"", respect_cancel: bool = True) -> bytes:
+    """读到对端关闭或超过 `limit` 字节;`idle_timeout` 秒没有新数据算超时。
+
+    `prefix` 是 `_recv_line` 多读回来的那一段(和 ack 挤在一起的服务数据),要算在
+    结果最前面。和 `_recv_line` 一样按 `_POLL` 轮询取消 —— fetch/tcp 这类读也别让
+    Ctrl+C 干等。
+    """
+    data = bytearray(prefix)
+    last = time.monotonic()
+    while len(data) <= limit:
+        if respect_cancel and _cancelled():
+            raise KeyboardInterrupt
+        remaining = idle_timeout - (time.monotonic() - last)
+        if remaining <= 0:
+            raise TimeoutError(f"{idle_timeout:.0f} 秒没有收到数据")
+        sock.settimeout(min(_POLL, remaining))
+        try:
+            chunk = sock.recv(8192)
+        except socket.timeout:
+            continue
+        if not chunk:
+            break
+        data += chunk
+        last = time.monotonic()
+    return bytes(data)
+
+
 @tool(
     agents=("main", "sub"),
     description="查看沙箱虚拟机的当前状态:进行到哪一步、是否已就绪。"
@@ -532,20 +610,25 @@ def vm_run(command: str, long_lived: bool = False) -> str:
     if not _vm_vmserver_host_port or not _vm_token:
         return "虚拟机 vmserver 未就绪,请稍后再试。"
 
-    import socket as sk, json
     timeout = VM_LONG_TIMEOUT if long_lived else VM_CMD_TIMEOUT
     req = {"token": _vm_token, "cmd": "exec", "command": command, "timeout": timeout}
     try:
-        s = sk.create_connection(("127.0.0.1", _vm_vmserver_host_port), timeout=10)
-        # 跟 timeout 联动,别硬编码 —— 原来是死值 90,长任务会被宿主先掐断,
-        # 而 guest 那边还在跑(结果就没人接了)。
-        s.settimeout(timeout + 30)
-        s.sendall((json.dumps(req, ensure_ascii=False) + "\n").encode("utf-8"))
-        line = s.makefile("rb").readline()
-        s.close()
-        resp = json.loads(line.decode("utf-8", "replace"))
+        s = socket.create_connection(("127.0.0.1", _vm_vmserver_host_port), timeout=10)
     except Exception as exc:  # noqa: BLE001 - 服务端可能挂了,给提示并可尝试重启
         return f"连接 vmserver 失败:{exc}(vmserver 可能未就绪或已退出,可稍后重试或看 vm_status)。"
+    try:
+        s.sendall((json.dumps(req, ensure_ascii=False) + "\n").encode("utf-8"))
+        # 跟 timeout 联动,别硬编码 —— 原来是死值 90,长任务会被宿主先掐断,
+        # 而 guest 那边还在跑(结果就没人接了)。等待期间按 _POLL 轮询取消。
+        line, _rest = _recv_line(s, timeout + 30)
+        resp = json.loads(line.decode("utf-8", "replace"))
+    except TimeoutError as exc:
+        return (f"vmserver 没有在预期时间内返回({exc})。命令可能还在 guest 里跑 —— "
+                f"vmserver 自己会到点才把它停下;稍后可用 vm_status 看状态。")
+    except Exception as exc:  # noqa: BLE001
+        return f"连接 vmserver 失败:{exc}(vmserver 可能未就绪或已退出,可稍后重试或看 vm_status)。"
+    finally:
+        s.close()
 
     if not resp.get("ok"):
         return f"vmserver 错误:{resp.get('error', 'unknown')}"
@@ -559,29 +642,36 @@ def _shq(s: str) -> str:
     return "'" + s.replace("'", "'\\''") + "'"
 
 
-def _vm_exec_raw(command: str, timeout: int = 60) -> dict:
+def _vm_exec_raw(command: str, timeout: int = 60, respect_cancel: bool = True) -> dict:
     """发一条 exec 到 guest 里的 vmserver,返回**原始响应 dict**(不截断、不拼摘要)。
 
     与 vm_run 的区别:这里拿的是完整响应(含任意大 output),由调用方决定怎么用;
     vm_run 面向模型、输出会截断后回显;文件传输(读回 base64)要的是完整字节,故走这里,
     这样文件内容只存在于工具函数内部,不会填进对话上下文。
+
+    `respect_cancel=False` 只给退出前的 `sync` 用 —— 刷盘是数据安全的最后一步,挂起的
+    Ctrl+C 不能把它掐掉(否则 QEMU 被 kill 前页缓存没落盘,刚写的文件丢了)。
     """
     st = vm_state_get()
     if st["status"] != "ready":
         return {"ok": False, "error": f"虚拟机还没就绪({st['step'] or st['status']})"}
     if not _vm_vmserver_host_port or not _vm_token:
         return {"ok": False, "error": "vmserver 未就绪"}
-    import socket as sk, json
     req = {"token": _vm_token, "cmd": "exec", "command": command, "timeout": timeout}
     try:
-        s = sk.create_connection(("127.0.0.1", _vm_vmserver_host_port), timeout=10)
-        s.settimeout(timeout + 30)
-        s.sendall((json.dumps(req, ensure_ascii=False) + "\n").encode("utf-8"))
-        line = s.makefile("rb").readline()
-        s.close()
-        return json.loads(line.decode("utf-8", "replace"))
+        s = socket.create_connection(("127.0.0.1", _vm_vmserver_host_port), timeout=10)
     except Exception as exc:  # noqa: BLE001
         return {"ok": False, "error": f"连接 vmserver 失败:{exc}"}
+    try:
+        s.sendall((json.dumps(req, ensure_ascii=False) + "\n").encode("utf-8"))
+        line, _rest = _recv_line(s, timeout + 30, respect_cancel=respect_cancel)
+        return json.loads(line.decode("utf-8", "replace"))
+    except TimeoutError as exc:
+        return {"ok": False, "error": f"vmserver 没有在预期时间内返回({exc})"}
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "error": f"连接 vmserver 失败:{exc}"}
+    finally:
+        s.close()
 
 
 @tool(
@@ -714,29 +804,26 @@ def vm_fetch(guest_url: str) -> str:
     if u.query:
         path += "?" + u.query
 
-    import socket as sk
     try:
-        s = sk.create_connection(("127.0.0.1", _vm_vmserver_host_port), timeout=10)
-        s.settimeout(30)
+        s = socket.create_connection(("127.0.0.1", _vm_vmserver_host_port), timeout=10)
+    except Exception as exc:  # noqa: BLE001
+        return f"vm_fetch 失败:连接 vmserver 失败:{exc}"
+    try:
         req = {"token": _vm_token, "cmd": "proxy", "host": host, "port": port}
         s.sendall((json.dumps(req, ensure_ascii=False) + "\n").encode("utf-8"))
-        ack = json.loads(s.makefile("rb").readline().decode("utf-8", "replace"))
+        ack_line, early = _recv_line(s, 30)   # early:和 ack 挤在一起的响应开头
+        ack = json.loads(ack_line.decode("utf-8", "replace"))
         if not (ack.get("ok") and ack.get("proxy")):
-            s.close()
             return f"vmserver proxy 失败:{ack.get('error', 'unknown')}"
-        # 通过已建立的透传连接发 HTTP GET,读响应
+        # ack 读用的是 0.5 秒轮询超时,别让它跟着这次的发送 —— 恢复成正常值。
+        s.settimeout(30)
+        # 通过已建立的透传连接发 HTTP GET,读响应(读的时候按 _POLL 轮询取消)
         s.sendall(f"GET {path} HTTP/1.1\r\nHost: {u.netloc}\r\nConnection: close\r\n\r\n".encode())
-        data = b""
-        while True:
-            c = s.recv(8192)
-            if not c:
-                break
-            data += c
-            if len(data) > 2_000_000:
-                break
-        s.close()
+        data = _recv_all(s, 30, 2_000_000, prefix=early)
     except Exception as exc:  # noqa: BLE001
         return f"vm_fetch 失败:{exc}"
+    finally:
+        s.close()
 
     if not data:
         return "(guest 服务无响应)"
@@ -773,28 +860,25 @@ def vm_tcp(host: str, port: int, data: str) -> str:
     if not _vm_vmserver_host_port or not _vm_token:
         return "虚拟机 vmserver 未就绪,请稍后再试。"
 
-    import socket as sk
     try:
-        s = sk.create_connection(("127.0.0.1", _vm_vmserver_host_port), timeout=10)
-        s.settimeout(30)
+        s = socket.create_connection(("127.0.0.1", _vm_vmserver_host_port), timeout=10)
+    except Exception as exc:  # noqa: BLE001
+        return f"vm_tcp 失败:连接 vmserver 失败:{exc}"
+    try:
         req = {"token": _vm_token, "cmd": "proxy", "host": host, "port": int(port)}
         s.sendall((json.dumps(req, ensure_ascii=False) + "\n").encode("utf-8"))
-        ack = json.loads(s.makefile("rb").readline().decode("utf-8", "replace"))
+        ack_line, early = _recv_line(s, 30)   # early:服务端的问候,可能和 ack 挤在一起
+        ack = json.loads(ack_line.decode("utf-8", "replace"))
         if not (ack.get("ok") and ack.get("proxy")):
-            s.close()
             return f"vmserver proxy 失败:{ack.get('error', 'unknown')}"
+        # ack 读用的是 0.5 秒轮询超时;这次 sendall 可能发一大段模型给的字节,恢复成 30 秒。
+        s.settimeout(30)
         s.sendall(data.encode("utf-8"))
-        reply = b""
-        while True:
-            c = s.recv(8192)
-            if not c:
-                break
-            reply += c
-            if len(reply) > 2_000_000:
-                break
-        s.close()
+        reply = _recv_all(s, 30, 2_000_000, prefix=early)
     except Exception as exc:  # noqa: BLE001
         return f"vm_tcp 失败:{exc}"
+    finally:
+        s.close()
 
     if not reply:
         return "(guest 服务无响应)"
@@ -809,22 +893,34 @@ def vm_tcp(host: str, port: int, data: str) -> str:
 
 def _vm_proxy_relay(guest_port: int, client) -> None:
     """把一条宿主连接经 vmserver proxy 转发到 guest:guest_port,双向泵字节。"""
-    import socket as sk, json
+    import socket as sk
+    up = None
     try:
         up = sk.create_connection(("127.0.0.1", _vm_vmserver_host_port), timeout=10)
+        req = {"token": _vm_token, "cmd": "proxy", "host": "127.0.0.1", "port": guest_port}
+        up.sendall((json.dumps(req, ensure_ascii=False) + "\n").encode("utf-8"))
+        # ack 用短超时轮询,别让它跟着下面的空闲超时等 3 小时。
+        ack_line, early = _recv_line(up, 30)
+        ack = json.loads(ack_line.decode("utf-8", "replace"))
+        if not (ack.get("ok") and ack.get("proxy")):
+            up.close()
+            client.close()
+            return
+        if early:
+            # vmserver 先连上游再回 ack,SSH banner 之类可能和 ack 挤在同一次 recv 里;
+            # 这些字节必须转给客户端,否则连接刚建立就少了一段。
+            client.sendall(early)
         # 空闲超时给足(VM_TUNNEL_IDLE_TIMEOUT,3 小时),和 vm_run 的命令额度分开 ——
         # 那个是"用户愿意等多久",这个是"SSH 挂着一动不动还能活多久",两个数没法共用。
         # 原来是 60 秒:HTTP 那种请求-响应太快、碰不到,但 SSH 这类长连接空闲一分钟就会被
         # 关掉方向、会话卡死。对端**真的**断开时 recv 会返回空串正常收尾,不靠它兜底。
         up.settimeout(VM_TUNNEL_IDLE_TIMEOUT)
-        req = {"token": _vm_token, "cmd": "proxy", "host": "127.0.0.1", "port": guest_port}
-        up.sendall((json.dumps(req, ensure_ascii=False) + "\n").encode("utf-8"))
-        ack = json.loads(up.makefile("rb").readline().decode("utf-8", "replace"))
-        if not (ack.get("ok") and ack.get("proxy")):
-            up.close()
-            client.close()
-            return
     except Exception:
+        if up is not None:
+            try:
+                up.close()      # 连上了但 ack 没成:上游也要关,别让 vmserver 干等
+            except Exception:
+                pass
         try:
             client.close()
         except Exception:
@@ -1182,32 +1278,36 @@ def _vm_cleanup() -> None:
     # 退出前先让 guest 把页缓存刷到虚拟磁盘。磁盘是会话资产、下次要接着用,而 QEMU
     # 是被 kill 的 —— guest 自己内存里还没落盘的写入会随它一起消失(实测:不 sync 时
     # 刚写的文件重启就没了,sync 之后能留下)。best-effort,连不上就算了。
+    #
+    # 刷盘**不理会挂起的取消**:退出/切换途中按过 Ctrl+C 的话,取消标记还是置着的,
+    # 让 sync 在第一次轮询就抛出去,等于白清 —— QEMU 随后被 kill,页缓存里的写入就丢了。
+    # (BaseException 的兜底仍然保留:清理流程本身不能被任何异常打断。)
     try:
         if vm_state_get().get("status") == "ready":
-            _vm_exec_raw("sync", timeout=15)
-    except Exception:
+            _vm_exec_raw("sync", timeout=15, respect_cancel=False)
+    except BaseException:  # noqa: BLE001 - 清理不能被打断
         pass
     try:
         if _vm_proc is not None and _vm_proc.poll() is None:
             _vm_proc.kill()          # 仅本进程起的 QEMU
             try:
                 _vm_proc.wait(timeout=5)
-            except Exception:
+            except BaseException:  # noqa: BLE001
                 pass
-    except Exception:
+    except BaseException:  # noqa: BLE001
         pass
     try:
         vm_tunnel_stop()  # 关闭所有常驻转发
-    except Exception:
+    except BaseException:  # noqa: BLE001
         pass
     try:
         _vm_log().unlink(missing_ok=True)
-    except OSError:
+    except BaseException:  # noqa: BLE001
         pass
     try:
         # 干净退出,把 pid 记录也清掉 —— 留着的话下次启动会把它当孤儿去查
         _qemu_pid_file(current_session_id()).unlink(missing_ok=True)
-    except OSError:
+    except BaseException:  # noqa: BLE001
         pass
 
 
