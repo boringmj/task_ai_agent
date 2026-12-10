@@ -36,6 +36,12 @@ VM_QEMU_SYSTEM = Path(os.environ.get("VM_QEMU_SYSTEM", str(VM_QEMU_DIR / "qemu-s
 VM_QEMU_IMG = Path(os.environ.get("VM_QEMU_IMG", str(VM_QEMU_DIR / "qemu-img.exe")))
 VM_DIR = Path(os.environ.get("VM_DIR", str(PROJECT_DIR / "vm")))
 VM_BASE = Path(os.environ.get("VM_BASE", str(VM_DIR / "alpine-vmserver.qcow2")))  # 预装 vmserver 的新 base,只读共享
+# **基础盘被会话 overlay 引用之后就不能再原地改内容** —— qcow2 的 backing 必须当成只读。
+# 2026-12-10 修 vmserver 时踩过:直接改 base,旧 overlay 再启动就读到过期的 inode/数据块,
+# guest 里报 "Bad message"、vmserver 起不来。所以那次把已有会话的 overlay 全部 rebase 到了
+# `vm/alpine-vmserver-legacy.qcow2`(改动前的原样 copy)。**这个 legacy 文件要一直留着**,
+# 直到那些会话都 `/vmreset` 过;新会话仍然从 `VM_BASE` 创建。
+# 以后再动基础盘:新开一个文件名 + 改 VM_BASE,旧 overlay 继续指旧文件,不要覆盖旧的。
 VM_ACCEL = os.environ.get("VM_ACCEL", "whpx")      # whpx 快;没开就设 tcg(慢但通用)
 VM_INSTANCE = uuid.uuid4().hex[:8]                 # 每进程唯一,决定端口等本进程资源的唯一性
 

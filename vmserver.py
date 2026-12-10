@@ -11,11 +11,13 @@ proxy 先回 {"ok":true,"proxy":true},之后该连接转为到 guest:host:port �
 安全:
 - token 每次请求都读 /root/.vm_token;无 token 文件 => 全部拒绝(镜像刚起时锁死)
 - token 不对 => 拒绝
-- 命令用**无 TTY 的 subprocess** 跑,自带超时,超时就 kill ——
+- 命令用**无 TTY 的 subprocess** 跑,自带超时,超时就杀掉**整个进程组** ——
+  只 kill `/bin/sh` 的话,管道里真正干活的子进程(apk、composer…)会活下来继续下载;
   交互程序(vim/top)因为没有 TTY 会自动失败,不会接管终端卡会话
 """
 import json
 import os
+import signal
 import socket
 import subprocess
 import sys
@@ -55,18 +57,33 @@ def handle_exec(conn, req) -> None:
         respond(conn, {"ok": False, "error": "empty command"})
         return
     timeout = max(1, min(int(req.get("timeout", DEFAULT_TIMEOUT)), MAX_TIMEOUT))
-    # 无 TTY:交互程序(vim/top)拿不到终端,直接快速失败
+    # 无 TTY:交互程序(vim/top)拿不到终端,直接快速失败。
+    # `start_new_session=True` 让这条命令自成一个进程组/session —— 超时时才能整组杀掉。
     proc = subprocess.Popen(command, shell=True,
-                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            start_new_session=True)
     timed_out = False
     try:
         out, _ = proc.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        proc.kill()
+    except subprocess.TimeoutExpired as exc:
+        # **杀整个进程组,不是只杀 `/bin/sh`。** 管道里真正干活的是子进程(apk 下载、
+        # composer 解包),只 kill sh 的话它们会继续跑,占着 CPU/带宽/磁盘 —— 而宿主
+        # 那边以为"已中断",可能重发一条,于是两个任务同时在跑。
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, OSError):
+            try:
+                proc.kill()          # 进程组都拿不到(极少见)时退回只杀外壳
+            except Exception:
+                pass
         try:
             out, _ = proc.communicate(timeout=3)
+        except subprocess.TimeoutExpired as again:
+            # 组里还有进程没被收掉(比如它自己 setsid 跑了):把已经收到的输出捡回来。
+            # 超时的命令往往正是靠那半截报错才看得懂,不能白扔。
+            out = again.output or exc.output or b""
         except Exception:
-            out = b""
+            out = exc.output or b""
         timed_out = True
     output = out[:MAX_OUTPUT].decode("utf-8", "replace")
     respond(conn, {"ok": True, "output": output, "rc": proc.returncode,

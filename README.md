@@ -312,11 +312,20 @@ token 预算做确定性收缩(摘掉旧工具输出、截断超长消息,不调
 vm/qemu/                  QEMU 本体(qemu-system-x86_64.exe、qemu-img.exe 及依赖的
                           DLL 与 share/ 固件 —— share/ 必须挨着 exe,QEMU 靠它找 BIOS)
 vm/alpine-vmserver.qcow2  基础盘,预装 vmserver,全体共享、只读
+vm/alpine-vmserver-legacy.qcow2  旧基础盘(2026-12-10 修 vmserver 之前的原样 copy)。
+                          老会话的 overlay 指着它,别删 —— 等那些会话都 /vmreset 过后才能清
 vm/base-clean.qcow2       干净 Alpine 底本,留着以便重建基础盘
 ```
 
 没准备好时:`vm_status` 会告诉你状态,其余功能**完全不受影响**(VM 默认也不随会话启动)。
 虚拟机是每会话一块 overlay 磁盘,所以重置 / 丢弃某个会话不会影响别的会话。
+
+**基础盘不能在原地改内容。** overlay 把 backing 当成只读快照:直接改基础盘,老会话
+再启动就会读到过期的元数据(实测 guest 里报 `Bad message`,vmserver 起不来)。要更新
+基础盘(比如换一版 vmserver):**新建一个文件名、改 `VM_BASE` 指过去**,老 overlay 继续
+指老文件 —— 新会话用新盘,老会话用老盘;想迁移就 `/vmreset`(会用当前 `VM_BASE` 重建
+那个会话的盘)。2026-12-10 就是这么做的:新盘是 `alpine-vmserver.qcow2`,老会话已
+rebase 到 `alpine-vmserver-legacy.qcow2`。
 
 另有一个 Windows 上的注意点:**别改 guest 的 root 密码**。程序靠串口登录进去注入 token,
 改了密码虚拟机就起不来,而且报错看不出原因。
