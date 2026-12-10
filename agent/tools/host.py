@@ -441,6 +441,9 @@ def host_shell(command: str, purpose: str, cwd: str | None = None,
         else:
             decision = "allowlist"
     else:  # trusted:信封和硬拒仍然生效,只是不再逐条审查
+        # **REVIEW 在这里等于放行。** 静态层不再按工具名判断「装包」之后,装依赖、
+        # 装系统软件这类操作在 trusted 下不会被审查 —— 这是 trusted 的本意(不再逐条
+        # 审查),也是在 rules.py 里放弃穷举时必须接受的一面。要这层保护就用 auto。
         if level in (BLOCK, DENY):
             _record(command, purpose, cwd_path, spec, env, findings, "deny",
                     next((f.reason for f in findings if f.level == level), "规则拒绝"),

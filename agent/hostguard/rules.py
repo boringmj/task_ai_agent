@@ -74,11 +74,6 @@ _PRIV = {
 }
 # 会脱离工具生命周期的
 _DETACHED = {"start-process", "start-job", "scheduledjob", "nohup", "start"}
-# 包管理
-_PACKAGE = {
-    "pip", "pip3", "npm", "yarn", "pnpm", "winget", "choco", "scoop",
-    "msiexec", "apt", "apt-get", "apk", "gem", "composer", "conda",
-}
 # 解释器:带 -c/-e 就是任意代码。**名字必须按版本后缀归一**,否则 `python3.12 -c`
 # 这种最常见的写法会从硬拒掉成灰区 —— trusted 模式就把它跑了。
 _INTERPRETER_RE = re.compile(
@@ -684,30 +679,11 @@ def _check_detached(findings: list[Finding], seg: Segment, info: CommandInfo) ->
              "需要长任务就让用户自己起,或拆成更短的命令。")
 
 
-def _check_package(findings: list[Finding], seg: Segment) -> None:
-    exe = seg.exe
-    args = [w.lower() for w in seg.args]
-    if exe not in _PACKAGE:
-        return
-    # 查已装了什么,不改环境;交给通用审查(不按"安装"处理)。
-    if args and args[0] in ("list", "ls", "show", "freeze", "--version", "-v"):
-        return
-    global_install = (
-        (exe in ("pip", "pip3") and "install" in args
-         and not any(a in ("--target", "-t") for a in args))
-        or (exe in ("npm", "yarn", "pnpm") and "add" in args and "-g" in args)
-        or (exe in ("npm", "yarn", "pnpm") and "install" in args and "-g" in args)
-        or exe in ("winget", "choco", "scoop", "msiexec", "apt", "apt-get",
-                   "apk", "gem", "composer", "conda")
-    )
-    if global_install:
-        _add(findings, "HS-PKG-001", DENY,
-             "这会安装/修改系统级软件或全局 Python 包",
-             "装包会改用户环境;让用户自己在终端里装,或装进项目虚拟环境。")
-    else:
-        _add(findings, "HS-PKG-002", REVIEW,
-             "包管理器会执行项目/包里的脚本(npm run、postinstall 等)",
-             "审查器会结合用户请求判断;脚本内容不在命令行里,拿不准就让用户来。")
+# **不再按工具名判断"装包"这一类操作。** 哪个可执行文件是包管理器、它默认把东西
+# 装到哪儿,取决于用户环境(版本、包装脚本、项目配置),静态层永远列不全、也判不准
+# —— 实测就因此把项目内的 `composer install` 当成"改系统"拒了。静态规则只留不依赖
+# 环境就成立的事实(写法、参数里的路径);"这次装包和用户请求有没有关系"交给审查器
+# (它拿得到用户原话和授权信封),没被认出来的命令本来就落在 HS-UNKNOWN-001(REVIEW)。
 
 
 def _check_resource(findings: list[Finding], info: CommandInfo) -> None:
@@ -847,14 +823,14 @@ def may_write(info: CommandInfo) -> bool:
                            "rev-parse", "describe", "ls-files", "blame", "grep",
                            "tag", "config", "help", "--version", "version"):
                 return True
-        if seg.exe in _PACKAGE and any(
-                w in ("install", "add", "update", "upgrade") for w in seg.args):
-            return True
-        # 包管理器的 run/build/test 会执行项目脚本并写产物;构建器和原地编辑器
-        # 同样会改工作区。它们不在 _WRITE 里(不是直接的文件命令),漏掉就少一张
-        # 轮前基线 —— 回滚时分不清哪些是 AI 改的。
-        if seg.exe in ("npm", "yarn", "pnpm") and any(
-                w in ("run", "build", "test", "start") for w in seg.args):
+        # 安装/更新类动词本身就可能写盘,不按工具名判断 —— 新出的包管理器也一样。
+        # **扫全部参数,不只看前两个**:`yarn workspace app add x`、
+        # `npm --prefix p install`、`pnpm --filter a run build` 的动词都在后面。
+        # 这里只决定**要不要拍轮前基线**:多拍一张只是慢一点,漏拍才会让回滚分不清
+        # 哪些是 AI 改的,所以宁可宽一点。
+        args = [w.lower() for w in seg.args]
+        if any(w in ("install", "add", "update", "upgrade",
+                     "run", "build", "test", "start") for w in args):
             return True
         if seg.exe in ("make", "cmake", "ninja", "cargo", "go", "dotnet",
                        "mvn", "gradle", "sed", "patch", "rsync", "ln"):
@@ -929,16 +905,10 @@ def evaluate(info: CommandInfo, env: Envelope, cwd: Path) -> list[Finding]:
                     a in (".", "--") or a.startswith("--") for a in git_args[1:])):
                 _add(findings, "HS-GIT-003", REVIEW,
                      "这会覆盖工作区里未提交的改动", "审查器会核对它是否与用户请求有关。")
-        if exe in ("python", "python3", "py") and "-m" in [a.lower() for a in seg.args] \
-                and "pip" in [a.lower() for a in seg.args] \
-                and "install" in [a.lower() for a in seg.args]:
-            _add(findings, "HS-PKG-001", DENY,
-                 "通过 python -m pip 安装会改用户环境", "让用户自己装,或装进项目虚拟环境。")
         _check_network(findings, info, seg, env)
         _check_persist(findings, seg)
         _check_privilege(findings, seg, info)
         _check_detached(findings, seg, info)
-        _check_package(findings, seg)
         _check_resource(findings, info)
         if worst(findings) == BLOCK:
             return findings

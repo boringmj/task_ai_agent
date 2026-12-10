@@ -61,7 +61,7 @@ def _status(env: he.Envelope) -> str:
         "  /hostshell off                   关闭(并停掉后台命令)",
         "  /hostshell dirs <路径;[路径]>     设置可写目录",
         "  /hostshell dirs reset            恢复为工作区",
-        "  /hostshell network on|off        允许/禁止联网命令",
+        "  /hostshell network on|off        允许/禁止联网命令(进入 auto/trusted 时默认打开)",
         "  /hostshell review on|off         auto 模式下是否启用 AI 审查",
         "  /hostshell jobs                  列出本会话的后台命令",
         "  /hostshell out <id> [行数]        查看某个后台命令的输出",
@@ -105,7 +105,7 @@ def _log(args: str) -> str:
         "/hostshell manual|auto|trusted   切换模式(off 关闭)\n"
         "/hostshell dirs <路径;[路径]>     设置可写目录,多个用 ; 分隔\n"
         "/hostshell dirs reset            恢复为工作区\n"
-        "/hostshell network on|off        允许/禁止联网命令\n"
+        "/hostshell network on|off        允许/禁止联网命令(进入 auto/trusted 时默认打开)\n"
         "/hostshell review on|off         auto 模式下是否启用 AI 审查\n"
         "/hostshell jobs                  列出本会话的后台命令\n"
         "/hostshell out <id> [行数]        查看某个后台命令的输出\n"
@@ -114,7 +114,10 @@ def _log(args: str) -> str:
         "\n"
         "auto 模式不会停下来等你:规则或审查拒绝时,命令直接不执行,理由返回给 agent。\n"
         "trusted 模式不再逐条审查,但硬拒规则(通配符删除、写系统目录、凭据、持久化等)\n"
-        "和授权信封仍然生效。"
+        "和授权信封仍然生效。\n"
+        "网络默认跟随模式:进 auto/trusted 时自动打开,想收窄再用 /hostshell network off。\n"
+        "装包、构建这类「和你请求有关但这个环境做起来是什么后果」的判断交给 AI 审查器\n"
+        "(auto 模式);静态规则只认写法上就危险的命令。"
     ),
     hint="用户想让 agent 直接在这台机器上执行命令、或要调整宿主机授权范围时。",
 )
@@ -128,26 +131,40 @@ def cmd_hostshell(c: Context) -> str:
         return _status(env)
 
     if action == "off":
-        he.set_envelope(replace(env, mode="off"))
+        # 关了就按 off 的默认把网络也落下,状态页不会出现「已关闭;网络:开」。
+        he.set_envelope(replace(env, mode="off", network=he.network_default("off")))
         _sync_info(c.messages)
         # 关掉宿主机命令却留着一堆后台进程,等于关了个寂寞 —— 一并停掉。
         stopped = jobs.clear_all()
         note = f"已停止 {stopped} 个后台命令。" if stopped else ""
         return "宿主机命令已关闭。" + note
     if action in ("manual", "auto", "trusted"):
-        new = he.set_envelope(replace(env, mode=action))
+        # **网络跟随模式**:auto/trusted 一进来就把网络打开 —— 用户开这个模式的意思
+        # 就是「这些活你去干」,而干活大多要联网。想收窄再 `/hostshell network off`。
+        # 但 `.env` 里显式设了 `HOST_SHELL_NETWORK` 就按它(见 envelope.network_default),
+        # 否则「显式关闭」会被一次模式切换悄悄推翻。
+        new = he.set_envelope(replace(
+            env, mode=action, network=he.network_default(action)))
         _sync_info(c.messages)
+        if action in ("auto", "trusted") and not new.network:
+            net_note = ("网络保持关闭(HOST_SHELL_NETWORK 指定了默认值);"
+                        "要用就 /hostshell network on。\n")
+        elif action in ("auto", "trusted"):
+            net_note = "网络已随模式打开;要收窄用 /hostshell network off。\n"
+        else:
+            net_note = ""
         if action == "trusted":
             return (
                 "宿主机命令已切到 trusted。\n"
-                "注意:未命中硬拒规则的命令会**直接执行**,不再逐条确认或审查。\n"
-                "授权信封仍然生效:授权目录外的写入、网络关闭时的外联仍会被拒。\n"
-                + new.describe()
+                "注意:未命中硬拒规则的命令会**直接执行**,不再逐条确认或审查 ——\n"
+                "包括装包这类静态规则不再按工具名拦截、只在 auto 下交给审查器的操作。\n"
+                "授权信封仍然生效:授权目录外的写入会被拒。\n"
+                + net_note + new.describe()
             )
         if action == "auto" and not new.review:
             return ("宿主机命令已切到 auto,但 AI 审查是关闭的 —— 未分类命令会被拒绝。\n"
-                    "要放行灰区命令,用 /hostshell review on。\n" + new.describe())
-        return f"宿主机命令已切到 {action}。\n{new.describe()}"
+                    "要放行灰区命令,用 /hostshell review on。\n" + net_note + new.describe())
+        return f"宿主机命令已切到 {action}。\n{net_note}{new.describe()}"
     if action == "dirs":
         if arg.lower() == "reset":
             new = he.set_envelope(replace(env, allow_dirs=(ROOT,)))

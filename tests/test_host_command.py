@@ -12,9 +12,12 @@ from agent.hostguard import envelope as he
 from agent.hostguard.envelope import Envelope
 
 
-def _run(text: str, messages: list[dict] | None = None):
-    c = ctx.AgentCtx(role="main")
-    c.host_envelope = Envelope(mode="off")
+def _run(text: str, messages: list[dict] | None = None, c=None):
+    """跑一条 `/hostshell`。**传 c 就沿用同一个上下文** —— 有些用例要连做两步
+    (先开 auto 再关网络),信封挂在上下文上,换一个上下文就等于从头开始。"""
+    if c is None:
+        c = ctx.AgentCtx(role="main")
+        c.host_envelope = Envelope(mode="off")
     msgs = messages if messages is not None else [{"role": "system", "content": "# 角色"}]
     with ctx.use(c):
         out = commands.dispatch(text, commands.Context(msgs))
@@ -72,6 +75,75 @@ def test_network_switch():
     assert c.host_envelope.network is True
     _, _, c = _run("/hostshell network off")
     assert c.host_envelope.network is False
+
+
+def test_auto_and_trusted_turn_the_network_on_with_the_mode(monkeypatch):
+    """进入 auto/trusted 就是一次完整授权:再单独要求开网络不符合直觉。"""
+    monkeypatch.delenv("HOST_SHELL_NETWORK", raising=False)
+    _, _, c = _run("/hostshell auto")
+    assert c.host_envelope.network is True
+
+    _, _, c = _run("/hostshell trusted")
+    assert c.host_envelope.network is True
+
+
+def test_network_can_still_be_turned_off_after_auto(monkeypatch):
+    """「除非显式关闭」:模式打开之后,用户可以再收窄。"""
+    monkeypatch.delenv("HOST_SHELL_NETWORK", raising=False)
+    _, _, c = _run("/hostshell auto")
+    assert c.host_envelope.network is True
+    out, _, c = _run("/hostshell network off", c=c)
+    assert "关闭" in out
+    assert c.host_envelope.mode == "auto"
+    assert c.host_envelope.network is False
+
+
+def test_an_explicit_env_network_off_wins_over_auto(monkeypatch):
+    """`.env` 显式写了 0,`/hostshell auto` 不能把它悄悄推翻。"""
+    monkeypatch.setenv("HOST_SHELL_NETWORK", "0")
+    out, _, c = _run("/hostshell auto")
+    assert c.host_envelope.network is False
+    assert "保持关闭" in out, "得告诉用户为什么网络没打开"
+
+
+def test_switching_modes_resets_the_network_per_mode(monkeypatch):
+    """网络跟随模式:auto 打开后切到 off/manual,按它们的默认落下。"""
+    monkeypatch.delenv("HOST_SHELL_NETWORK", raising=False)
+    _, _, c = _run("/hostshell auto")
+    assert c.host_envelope.network is True
+
+    _, _, c = _run("/hostshell off", c=c)
+    assert c.host_envelope.network is False
+
+    _, _, c = _run("/hostshell auto", c=c)
+    assert c.host_envelope.network is True
+    _, _, c = _run("/hostshell manual", c=c)
+    assert c.host_envelope.network is False
+
+
+def test_manual_does_not_turn_the_network_on(monkeypatch):
+    """manual 每条命令都会弹确认,网络不必额外代开。"""
+    monkeypatch.delenv("HOST_SHELL_NETWORK", raising=False)
+    _, _, c = _run("/hostshell manual")
+    assert c.host_envelope.network is False
+
+
+def test_env_mode_decides_the_default_network(monkeypatch):
+    """`.env`:auto/trusted 默认联网;显式 `HOST_SHELL_NETWORK=0` 才是关。"""
+    monkeypatch.setenv("HOST_SHELL_MODE", "auto")
+    monkeypatch.delenv("HOST_SHELL_NETWORK", raising=False)
+    assert he.from_env().network is True
+
+    monkeypatch.setenv("HOST_SHELL_NETWORK", "0")
+    assert he.from_env().network is False
+
+    # 留空 = 没设(取消注释却忘了填值,不能悄悄变成「开」)。
+    monkeypatch.setenv("HOST_SHELL_NETWORK", "")
+    assert he.from_env().network is True
+
+    monkeypatch.setenv("HOST_SHELL_MODE", "manual")
+    monkeypatch.delenv("HOST_SHELL_NETWORK", raising=False)
+    assert he.from_env().network is False
 
 
 def test_review_switch():

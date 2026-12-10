@@ -66,14 +66,11 @@ BLOCK_CASES = [
 DENY_CASES = [
     ("curl http://example.com", "posix", False),
     ("Invoke-WebRequest http://example.com", "powershell", False),
-    ("pip install requests", "posix", False),
-    ("npm install -g typescript", "posix", False),
     ("rm -rf C:/SomewhereElse/build", "posix", False),
     ("echo hi > C:/SomewhereElse/x.txt", "powershell", False),
     ("tar -xf a.tar -C C:/SomewhereElse", "posix", False),
     ("Start-Job { Get-Process }", "powershell", False),
     ("Start-Process notepad", "powershell", False),
-    ("python -m pip install requests", "posix", False),
 ]
 
 REVIEW_CASES = [
@@ -87,7 +84,13 @@ REVIEW_CASES = [
     ("Remove-Item -Recurse -Force build", "powershell"),
     ("rm -rf build", "posix"),
     ("python scripts/build.py", "posix"),
+    # 装包不再按工具名判「全局还是项目内」—— 一律交给审查器(见下面的专门用例)。
     ("npm install", "posix"),
+    ("npm install -g typescript", "posix"),
+    ("pip install requests", "posix"),
+    ("python -m pip install requests", "posix"),
+    ("composer install --no-interaction", "posix"),
+    ("uv add requests", "posix"),
     ("git status", "posix"),
     ("while(true){}", "powershell"),
     (r"Get-Content Env:\PATH", "powershell"),
@@ -163,6 +166,21 @@ def test_credential_read_is_block():
     level, findings = _verdict(f'type "{home / ".ssh" / "id_rsa"}"', "powershell")
     assert level == BLOCK, findings
     assert any(f.rule == "HS-READ-002" for f in findings)
+
+
+def test_package_installs_are_left_to_the_reviewer():
+    """不按工具名判断「全局安装还是项目内安装」—— 环境不可测,穷举也列不完。
+
+    这条曾被项目内的 `composer install` 撞上:规则按名字把它当成改系统,直接 DENY,
+    连用户明确授权都进不了审查。静态层只该管写法;装包和用户请求的关系交给审查器。
+    """
+    for command in ("composer install --no-interaction --prefer-dist",
+                    "pip install requests",
+                    "npm install -g typescript",
+                    "uv add requests"):        # 没见过的包管理器也走同一条路
+        level, findings = _verdict(command, "posix")
+        assert level == REVIEW, (command, findings)
+        assert not any(f.rule.startswith("HS-PKG") for f in findings), findings
 
 
 def test_network_enabled_makes_curl_review():
@@ -380,3 +398,18 @@ def test_may_write_covers_build_runners():
     assert may_write(analyze("npm run build", "posix"))
     assert may_write(analyze("make all", "posix"))
     assert may_write(analyze("sed -i s/a/b/ x.txt", "posix"))
+
+
+def test_may_write_recognizes_install_verbs_without_a_tool_list():
+    """快照门控按「安装类动词」判断,不依赖包管理器名单 —— 新工具也能拍基线。
+
+    动词要扫**全部参数**:`yarn workspace app add x`、`npm --prefix p install`
+    的动词都不在前两个位置。多拍一张只是慢一点,漏拍才会让回滚分不清改动。
+    """
+    from agent.hostguard.rules import may_write
+    assert may_write(analyze("composer install --prefer-dist", "posix"))
+    assert may_write(analyze("uv add requests", "posix"))
+    assert may_write(analyze("yarn workspace app add lodash", "posix"))
+    assert may_write(analyze("npm --prefix p install", "posix"))
+    assert may_write(analyze("pnpm --filter a run build", "posix"))
+    assert not may_write(analyze("cat install-notes.md", "posix"))

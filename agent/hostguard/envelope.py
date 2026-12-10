@@ -83,7 +83,9 @@ class Envelope:
 
     mode: str = "off"                 # off / manual / auto / trusted
     allow_dirs: tuple[Path, ...] = (ROOT,)
-    network: bool = False             # 默认断网:外发是最难撤回的一类操作
+    # 联网。**默认跟随模式**:auto/trusted 一进来就开(见 `from_env` 和 /hostshell),
+    # 显式 `/hostshell network off` 或 `HOST_SHELL_NETWORK=0` 可以关掉。
+    network: bool = False
     read_all: bool = True             # 读默认全盘,但敏感路径另有规则
     review: bool = True               # auto 模式下是否调用 AI 审查器
     review_model: str = ""            # 空 = 复用主模型
@@ -117,13 +119,30 @@ class Envelope:
         )
 
 
+def network_default(mode: str) -> bool:
+    """网络默认值跟着模式走:auto/trusted 是开的,manual/off 是关的。
+
+    **为什么不是独立的开关**:用户开 auto 的意思是「这些活你去干」,而干活(装依赖、
+    拉代码、调接口)大多要联网。再单独要求开一次网络,结果就是人以为已经授权了、
+    agent 却处处被拦 —— 这比多给一点权限更糟,因为它不可预期。
+
+    显式设了 `HOST_SHELL_NETWORK` 就按它(`0` = 强制关闭,`1` = 强制打开);
+    **留空当作没设** —— `.env.example` 就是 `HOST_SHELL_NETWORK=` 的写法,取消
+    注释却忘了填值时不能悄悄变成「开」。
+    """
+    raw = (os.environ.get("HOST_SHELL_NETWORK") or "").strip()
+    if raw:
+        return _flag("HOST_SHELL_NETWORK")
+    return mode in ("auto", "trusted")
+
+
 def from_env() -> Envelope:
     """按 `.env` 拼一份信封。**每次现读**,不在导入时冻结 —— 测试要能改环境变量。"""
     mode = os.environ.get("HOST_SHELL_MODE", "off").strip().lower()
     return Envelope(
         mode=mode,
         allow_dirs=_dirs_from_env(),
-        network=_flag("HOST_SHELL_NETWORK"),
+        network=network_default(mode),
         read_all=_flag("HOST_SHELL_READ_ALL", "1"),
         review=_flag("HOST_SHELL_REVIEW", "1"),
         review_model=os.environ.get("HOST_REVIEW_MODEL", "").strip(),
