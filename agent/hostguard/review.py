@@ -36,7 +36,9 @@ def _float_env(name: str, default: float) -> float:
         return default
 
 
-REVIEW_TIMEOUT = _float_env("HOST_REVIEW_TIMEOUT", 8.0)
+# 审查器复用主模型(思考型),8 秒连一次像样的判断都不够 —— 实测 composer 类命令
+# 三次全在 APITimeoutError 上 fail-closed。默认给足 3 分钟;嫌慢可配 HOST_REVIEW_MODEL。
+REVIEW_TIMEOUT = _float_env("HOST_REVIEW_TIMEOUT", 180.0)
 # 300 对「思考型模型」太紧:它可能先花掉预算再吐 JSON,最后只剩半截或空内容。
 # 审查只在灰区命令上跑,多给几百 token 比一次误拒 + 一次重试便宜得多。
 REVIEW_MAX_TOKENS = _int_env("HOST_REVIEW_MAX_TOKENS", 800)
@@ -172,6 +174,9 @@ def _call_model(messages: list[dict], model: str):
         temperature=0,
         max_tokens=REVIEW_MAX_TOKENS,
         timeout=REVIEW_TIMEOUT,
+        # 关掉 SDK 自动重试:重试策略由 REVIEW_ATTEMPTS 统一管,否则单轮超时会被
+        # SDK 的 3 次尝试放大成 3 倍,3 分钟的上限会变成 9 分钟、两轮 18 分钟。
+        max_retries=0,
         extra_headers=session_headers(),
     )
     # 审查请求也是真花的钱:记在**发起它的那个 agent** 头上(审查常跑在复制出来的

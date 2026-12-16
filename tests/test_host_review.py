@@ -169,6 +169,23 @@ def test_placeholder_in_user_text_is_not_expanded():
     assert "{command} 这是用户原话" in text
 
 
+def test_call_model_disables_sdk_retries(monkeypatch):
+    """单轮等待只受 REVIEW_TIMEOUT 约束,不该被 SDK 自动重试放大成数倍。"""
+    captured = {}
+
+    class _Completions:
+        def create(self, **kwargs):
+            captured.update(kwargs)
+            return _Resp("{}")
+
+    from agent import core
+    monkeypatch.setattr(core, "client", SimpleNamespace(
+        chat=SimpleNamespace(completions=_Completions())))
+    R._call_model([{"role": "user", "content": "x"}], "m")
+    assert captured["max_retries"] == 0
+    assert captured["timeout"] == R.REVIEW_TIMEOUT
+
+
 def test_no_user_turns_short_circuits_without_a_model_call(monkeypatch):
     called = []
     monkeypatch.setattr(R, "_call_model", lambda *a, **k: called.append(1))
