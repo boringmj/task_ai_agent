@@ -590,6 +590,8 @@ def _wait_cache_warm(tid: str) -> str:
     end = time.monotonic() + SUB_WARM_TIMEOUT
     got = False
     while time.monotonic() < end:
+        if ctx.cancel_requested():
+            raise KeyboardInterrupt
         c = getattr(tick, "ctx", None)
         if c is not None and (c.total_usage or {}).get("requests", 0) >= 1:
             got = True
@@ -607,7 +609,11 @@ def _wait_cache_warm(tid: str) -> str:
     if not got:
         return (f"({tid} 的第一次请求还没回来,没等到缓存落盘就先放行了 —— 这一批可能"
                 f"没吃上缓存;要更稳可以调大 SUBAGENT_WARM_TIMEOUT)")
-    time.sleep(SUB_WARM_SETTLE)
+    settle_end = time.monotonic() + SUB_WARM_SETTLE
+    while time.monotonic() < settle_end:
+        if ctx.cancel_requested():
+            raise KeyboardInterrupt
+        time.sleep(min(WAIT_POLL, max(0.0, settle_end - time.monotonic())))
     return ""
 
 
@@ -784,6 +790,10 @@ def _wait_for(t: Task, timeout: float | None) -> dict:
     first = True
     try:
         while True:
+            # 跨线程取消(L2 的 UI 线程只会置 cancel_event,不会给工作线程抛异常)。
+            # 这里不查的话,前台等子 agent 时按 Ctrl+C 毫无反应,只能等它自然结束。
+            if ctx.cancel_requested():
+                raise KeyboardInterrupt
             if t.notifier.wait(WAIT_POLL):
                 t.delivered = True      # 交到主 agent 手上了,别再通报一遍
                 return report(t)

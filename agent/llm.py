@@ -2,9 +2,8 @@ from __future__ import annotations
 
 import os
 
-from rich.markdown import Markdown
-
 from . import ctx, prompts, ui
+from .ui import Markdown
 from .core import (
     CONVERSATION_TITLE,
     MODEL,
@@ -238,6 +237,25 @@ def _reasoning_of(delta) -> str:
     return ""
 
 
+def _content_text(content) -> str:
+    """消息 content 的纯文本视图。图片等多段内容只取文字段,不带上 data URL。"""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for part in content:
+            if not isinstance(part, dict):
+                continue
+            if part.get("type") == "text":
+                text = part.get("text")
+                if isinstance(text, str):
+                    parts.append(text)
+            elif part.get("type") == "image_url":
+                parts.append("[图片]")
+        return "\n".join(p for p in parts if p)
+    return "" if content is None else str(content)
+
+
 def _prethink_transcript(messages: list[dict]) -> str:
     """给前置思考器看的一小段最近对话。
 
@@ -255,7 +273,7 @@ def _prethink_transcript(messages: list[dict]) -> str:
         recent = recent[-PRETHINK_CONTEXT_MESSAGES:]
     lines = []
     for m in recent:
-        text = (m.get("content") or "").strip()
+        text = _content_text(m.get("content")).strip()
         if not text:
             continue
         if len(text) > PRETHINK_CONTEXT_CHARS:

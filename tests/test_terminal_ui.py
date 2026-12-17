@@ -114,6 +114,43 @@ def test_subagent_progress_does_not_touch_the_main_status():
         ui.set_tui(False)
 
 
+def test_markdown_tables_wrap_instead_of_truncating():
+    """表格里的中文长句/长标识符要折行完整显示,不能像 rich 默认那样截成「…」。"""
+    md = (
+        "| 说明 |\n|---|\n| 完全普通的 PHP 类,换到 Laravel/Symfony 只需在那边把接口绑定好;"
+        "base\\LogInterface、base\\CacheInterface、App::make(...)、App::instance(...) |\n"
+    )
+    buf = io.StringIO()
+    Console(file=buf, width=40, force_terminal=False,
+            color_system=None).print(ui.Markdown(md))
+    out = buf.getvalue()
+    assert "…" not in out, "表格单元格被省略号截断了"
+    assert "".join(
+        "完全普通的 PHP 类,换到 Laravel/Symfony 只需在那边把接口绑定好;"
+        "base\\LogInterface、base\\CacheInterface、App::make(...)、App::instance(...)".split()
+    ) in "".join(out.split())
+    assert "base\\CacheInterface" in "".join(out.split())
+
+
+def test_markdown_tables_stay_within_console_width():
+    md = (
+        "| 层次 | 典型写法 | 迁移成本 | 说明 |\n|---|---|---|---|\n"
+        "| 依赖了框架契约 | `base\\LogInterface`、`base\\CacheInterface` | 中高 | "
+        "要么改成框架无关的自己的接口 + 在新框架里写适配器,要么整个替换 |\n"
+    )
+    buf = io.StringIO()
+    Console(file=buf, width=60, force_terminal=False,
+            color_system=None).print(ui.Markdown(md))
+    out = buf.getvalue()
+    lines = out.splitlines()
+    assert "…" not in out, "列变窄时也不能截断"
+    joined = "".join(out.split())
+    for token in ("base\\", "LogInterface", "CacheInterface", "整个替换"):
+        assert token in joined
+    from rich.cells import cell_len
+    assert all(cell_len(ln) <= 60 for ln in lines)
+
+
 def test_streaming_updates_the_tui_status_and_clears_it():
     console = _plain()
     ui.set_tui(True)

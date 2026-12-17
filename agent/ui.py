@@ -19,14 +19,131 @@ import os
 import re
 import threading
 import time
+import unicodedata
 from contextlib import contextmanager
 
+from rich import box as _rich_box
 from rich.cells import cell_len
+from rich.containers import Lines
 from rich.live import Live
-from rich.markdown import Markdown
+from rich.markdown import Markdown as _RichMarkdown, TableElement as _RichTableElement
+from rich.table import Table as _RichTable
 from rich.text import Text
 
 from . import ctx
+
+
+# ---- markdown 表格:折行而不是省略 ----
+# rich 的 Markdown 表格默认 overflow 是 ellipsis(Column 默认值),而且它按空白断词:
+# 中文长句、命名空间、`#[属性]` 这类不含空格的长串超出列宽时会被直接截成「…」,
+# 表格看起来就是「显示不全」。这里把表格列的 overflow 改成 fold,并给折行加中文/
+# 标点断点,保证内容完整显示。
+_BREAK_AFTER = set("、,，;；/\\|)]}>")
+_BREAK_BEFORE = set("({<")
+
+
+def _is_wide_char(ch: str) -> bool:
+    return bool(ch) and unicodedata.east_asian_width(ch) in ("W", "F")
+
+
+def _fold_offsets(text: str, width: int) -> list[int]:
+    """按显示宽度给出折行位置(字符下标),优先在中文/标点边界断。"""
+    if width <= 0 or not text:
+        return []
+    breaks: list[int] = []
+    line_start = 0
+    line_width = 0
+    last_break = -1
+    for i, ch in enumerate(text):
+        w = cell_len(ch)
+        if line_width + w > width and i > line_start:
+            cut = last_break if last_break > line_start else i
+            breaks.append(cut)
+            line_start = cut
+            line_width = sum(cell_len(text[k]) for k in range(cut, i))
+            last_break = -1
+        line_width += w
+        nxt = text[i + 1] if i + 1 < len(text) else ""
+        can_break = (
+            ch.isspace()
+            or _is_wide_char(ch) or _is_wide_char(nxt)
+            or ch in _BREAK_AFTER
+            or nxt in _BREAK_BEFORE
+        )
+        if can_break and i + 1 < len(text) and not nxt.isspace():
+            last_break = i + 1
+    return breaks
+
+
+class _FoldText(Text):
+    """表格单元格文本:用支持中文断点的折行替代 rich 的默认折行。"""
+
+    def wrap(self, console, width, *, justify=None, overflow=None,
+             tab_size=8, no_wrap=None):
+        wrap_justify = justify or self.justify or "default"
+        wrap_overflow = overflow or self.overflow or "ellipsis"
+        no_wrap = bool(self.no_wrap if no_wrap is None else no_wrap) \
+            or overflow == "ignore"
+        lines = Lines()
+        for line in self.split(allow_blank=True):
+            if "\t" in line:
+                line.expand_tabs(tab_size)
+            if no_wrap:
+                new_lines = Lines([line])
+            else:
+                offsets = _fold_offsets(str(line), width)
+                new_lines = line.divide(offsets)
+                for ln in new_lines:
+                    ln.rstrip_end(width)
+            if wrap_justify:
+                new_lines.justify(console, width, justify=wrap_justify,
+                                  overflow=wrap_overflow)
+            for ln in new_lines:
+                ln.truncate(width, overflow=wrap_overflow)
+            lines.extend(new_lines)
+        return lines
+
+
+def _as_fold_text(content):
+    if not isinstance(content, Text):
+        return content
+    return _FoldText(
+        content.plain,
+        style=content.style,
+        justify=content.justify,
+        overflow=content.overflow,
+        no_wrap=content.no_wrap,
+        end=content.end,
+        tab_size=content.tab_size,
+        spans=list(content.spans),
+    )
+
+
+class _FoldTableElement(_RichTableElement):
+    def __rich_console__(self, console, options):
+        table = _RichTable(
+            box=_rich_box.SIMPLE,
+            pad_edge=False,
+            style="markdown.table.border",
+            show_edge=True,
+            collapse_padding=True,
+        )
+        if self.header is not None and self.header.row is not None:
+            for column in self.header.row.cells:
+                heading = column.content.copy()
+                heading.stylize("markdown.table.header")
+                table.add_column(_as_fold_text(heading), overflow="fold")
+        if self.body is not None:
+            for row in self.body.rows:
+                table.add_row(*[_as_fold_text(element.content)
+                                for element in row.cells])
+        yield table
+
+
+class Markdown(_RichMarkdown):
+    """项目统一用的 Markdown:表格折行显示完整内容,不被富文本默认截断。"""
+
+    elements = {**_RichMarkdown.elements, "table_open": _FoldTableElement}
 
 
 def _env_bool(name: str, default: bool = True) -> bool:

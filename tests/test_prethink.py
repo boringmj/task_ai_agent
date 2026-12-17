@@ -178,3 +178,22 @@ def test_run_skips_prethink_for_sub_agents(model, monkeypatch):
 
     assert called == []
     assert [m["content"] for m in messages if m["role"] == "user"] == ["干活"]
+
+
+def test_prethink_transcript_accepts_image_content_list(monkeypatch):
+    """带图片的消息 content 是 list;前置思考的最近对话不能拿 .strip() 撞上去。"""
+    rec = _Recorder(reply="# 前置思考结果\n\n## 回复建议\n\n看图后回答")
+    monkeypatch.setattr(llm, "client", rec)
+    history = [
+        {"role": "user", "content": [
+            {"type": "text", "text": "这张截图是什么问题"},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+        ]},
+        {"role": "assistant", "content": "看起来是磁盘分区的问题"},
+    ]
+    out = llm.prethink("继续", history)
+    assert out.startswith("# 前置思考结果")
+    transcript = rec.calls[0]["messages"][1]["content"]
+    assert "这张截图是什么问题" in transcript
+    assert "[图片]" in transcript
+    assert "base64" not in transcript

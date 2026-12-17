@@ -84,6 +84,27 @@ def test_a_cancel_event_interrupts_a_long_tool(monkeypatch):
     assert calls == ["cancel"]
 
 
+def test_cancel_event_interrupts_a_foreground_task_wait():
+    """L2 的 Ctrl+C 只置 cancel_event:干等前台子 agent 时也必须能停下来。"""
+    from agent import tasks
+
+    t = tasks.Task(id="t1", prompt="干点活", status="running")
+    t.notifier = threading.Event()
+    t.awaited = True
+    me = ctx.AgentCtx(role="main")
+    me.cancel_event = threading.Event()
+
+    def fire():
+        time.sleep(0.1)
+        me.cancel_event.set()
+
+    threading.Thread(target=fire, daemon=True).start()
+    with ctx.use(me):
+        with pytest.raises(KeyboardInterrupt):
+            tasks._wait_for(t, timeout=5)
+    assert t.awaited is False, "不再等它之后要回落成后台通报"
+
+
 def test_repair_dangling_uses_the_specific_cancel_note():
     from agent import session
     msgs = [{

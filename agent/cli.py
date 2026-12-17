@@ -9,8 +9,6 @@ import threading
 import time
 from datetime import datetime
 
-from rich.markdown import Markdown
-
 from . import prompts
 from .core import (
     AUTO_COMPACT_RATIO,
@@ -50,7 +48,7 @@ from .tools.container import docker_cleanup_stale, docker_health
 from .tools.trash import purge_trash
 from .tools.vm import (VM_AUTOSTART, vm_autostart_note, vm_kickoff, vm_state_get,
                        session_reset_hint, vm_status)
-from .ui import clip as _clip
+from .ui import Markdown, clip as _clip
 
 
 def _replay_history(history: list[dict], source: str = "上次会话") -> None:
