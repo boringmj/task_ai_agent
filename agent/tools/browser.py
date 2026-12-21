@@ -62,7 +62,7 @@ BROWSER_ACTION_TIMEOUT_MS = int(BROWSER_TIMEOUT * 1000)
 
 _ACTIONS = (
     "open", "read", "snapshot", "click", "fill", "press", "scroll", "back",
-    "tabs", "switch", "upload", "download", "screenshot", "close",
+    "tabs", "switch", "close_tab", "upload", "download", "screenshot", "close",
 )
 _CONFIRM_ACTIONS = ("click", "fill", "press", "upload", "download")
 
@@ -72,6 +72,26 @@ _UPLOAD_DENY_PARTS = {".git", ".agent", ".trash", ".tmp"}
 # 主框架是 e1;子框架是 f1e1、f2e1……;shadow DOM 元素仍在所在框架里编号
 _REF_RE = re.compile(r"^(?:f\d+)?e\d+$")
 _KEY_RE = re.compile(r"^[A-Za-z0-9+\-_\s]{1,40}$")
+# 兼容 `ctrl+w` 这种小写/常用叫法:Playwright 的键盘名要求 `Control+w` 这种写法,
+# 小写 ctrl 会直接报 Unknown key「ctrl」。这里统一归一成 Playwright 认识的名字。
+_KEY_ALIASES = {
+    "ctrl": "Control", "control": "Control",
+    "shift": "Shift",
+    "alt": "Alt", "option": "Alt",
+    "meta": "Meta", "cmd": "Meta", "command": "Meta", "win": "Meta",
+    "super": "Meta",
+    "enter": "Enter", "return": "Enter",
+    "tab": "Tab",
+    "esc": "Escape", "escape": "Escape",
+    "backspace": "Backspace",
+    "delete": "Delete", "del": "Delete",
+    "space": "Space", "spacebar": "Space",
+    "up": "ArrowUp", "down": "ArrowDown",
+    "left": "ArrowLeft", "right": "ArrowRight",
+    "pageup": "PageUp", "pagedown": "PageDown",
+    "home": "Home", "end": "End", "insert": "Insert",
+}
+
 _WIN_RESERVED = {"con", "prn", "aux", "nul",
                  *(f"com{i}" for i in range(1, 10)),
                  *(f"lpt{i}" for i in range(1, 10))}
@@ -184,6 +204,20 @@ def _unique_path(directory: Path, filename: str) -> Path:
         if not candidate.exists():
             return candidate
     raise RuntimeError(f"目录 {directory} 里同名文件太多,无法生成不重名的名字")
+
+
+def _normalize_key(key: str) -> str:
+    """把 `ctrl+shift+t`、`enter` 这类写法归一成 Playwright 认的键盘名。"""
+    raw = (key or "").strip()
+    if not raw:
+        raise ValueError("key 不能为空")
+    parts = []
+    for part in raw.split("+"):
+        token = part.strip()
+        if not token:
+            raise ValueError(f"按键组合写法不对:{key!r}")
+        parts.append(_KEY_ALIASES.get(token.lower(), token))
+    return "+".join(parts)
 
 
 def _same_origin(a: str, b: str) -> bool:
@@ -715,6 +749,7 @@ class _Worker:
         self.last_url = ""
         self.last_ref_name = ""
         self.last_download_path = ""
+        self.last_tab: int | None = None
         self._thread = threading.Thread(
             target=self._thread_main, name=f"browser-{_sid_seg(sid)}", daemon=True)
         self._thread.start()
@@ -796,6 +831,7 @@ class _Worker:
             raise ValueError(f"未知浏览器动作:{method}")
         self.last_ref_name = ""
         self.last_download_path = ""
+        self.last_tab = None
         try:
             return fn(**kwargs)
         except BaseException as exc:
@@ -1089,6 +1125,7 @@ class _Worker:
     def _do_press(self, key: str) -> str:
         page = self._current_page()
         old = self._page_state(page)
+        key = _normalize_key(key)
         try:
             page.keyboard.press(key)
         except Exception as exc:  # noqa: BLE001
@@ -1129,8 +1166,14 @@ class _Worker:
         new = self._page_state(page)
         return _wrap_external([f"已后退到:{new['url']}"], _diff_snapshots(old, new))
 
+    def _open_pages(self) -> list:
+        try:
+            return [p for p in (self._context.pages or []) if not p.is_closed()]
+        except Exception:  # noqa: BLE001
+            return []
+
     def _do_tabs(self) -> str:
-        pages = list(self._context.pages or [])
+        pages = self._open_pages()
         lines = []
         active = self._current_page()
         for i, p in enumerate(pages):
@@ -1148,7 +1191,7 @@ class _Worker:
         return _wrap_external(["浏览器标签页(* 表示当前活动页)"], body)
 
     def _do_switch(self, tab: int = 0) -> str:
-        pages = list(self._context.pages or [])
+        pages = self._open_pages()
         if not pages:
             raise ValueError("浏览器里没有标签页")
         if tab < 0 or tab >= len(pages):
@@ -1164,6 +1207,53 @@ class _Worker:
         state = self._page_state(page)
         body = f"标题:{state['title'] or '(无)'}\nURL:{state['url']}\n\n{state['snapshot']}"
         return _wrap_external([f"已切换到标签页 [{tab}]"], body)
+
+    def _do_close_tab(self, tab: int | None = None) -> str:
+        pages = self._open_pages()
+        if not pages:
+            return "当前没有标签页。"
+        if len(pages) <= 1:
+            raise ValueError(
+                "只剩一个标签页,不能关闭;要关闭整个浏览器窗口请用 action=close。")
+        if tab is None:
+            target = self._current_page()
+            if target not in pages:
+                target = pages[-1]
+            idx = pages.index(target)
+        else:
+            if tab < 0 or tab >= len(pages):
+                raise ValueError(
+                    f"标签页编号 {tab} 超出范围(0..{len(pages) - 1})")
+            idx = tab
+            target = pages[idx]
+        try:
+            title = _one_line(target.title(), 120)
+        except Exception:  # noqa: BLE001
+            title = "(取不到标题)"
+        try:
+            url = _one_line(target.url, 300)
+        except Exception:  # noqa: BLE001
+            url = ""
+        try:
+            target.close()
+        except Exception as exc:  # noqa: BLE001
+            raise RuntimeError(f"关闭标签页 [{idx}] 失败:{_brief(exc)}") from None
+        self.last_tab = idx
+        remaining = self._open_pages()
+        if self._page is target or self._page is None or self._page.is_closed():
+            if remaining:
+                pick = remaining[min(idx, len(remaining) - 1)]
+                self._page = pick
+                try:
+                    pick.bring_to_front()
+                except Exception:  # noqa: BLE001
+                    pass
+        self._ref_frames.clear()
+        self._touch_url()
+        body = (f"已关闭标签页 [{idx}] {title}({url})。"
+                f"剩余 {len(remaining)} 个标签页;当前活动页:{self.last_url or '(无)'}。"
+                "页面已经变了,操作前请先 snapshot 拿新 ref。")
+        return _wrap_external([f"已关闭标签页 [{idx}]"], body)
 
     def _do_upload(self, ref: str, full_path: str) -> str:
         page = self._current_page()
@@ -1381,8 +1471,11 @@ def _run_action(action: str, sid: str, timeout: float = 60.0, **kwargs) -> str:
         "用 action 选择动作:"
         "open(url) 打开网址;read 读取渲染后正文;snapshot 列出可交互元素及 ref"
         "(含开放 shadow DOM 和同源/跨域 iframe,子框架 ref 形如 f1e2);"
-        "click(ref) 点击;fill(ref,value,submit) 填写;press(key) 按键;"
+        "click(ref) 点击;fill(ref,value,submit) 填写;"
+        "press(key) 页面内按键(用 Playwright 键名,如 Enter、Tab、Escape、Control+A;"
+        "浏览器级操作如关标签页请用 close_tab,不要用 press Control+w);"
         "scroll(direction,amount) 滚动;back 后退;tabs 列标签页;switch(tab) 切标签页;"
+        "close_tab(tab) 关闭某个/当前标签页(不要用 press Control+w 关标签页);"
         "upload(ref,path) 上传工作区文件;download(ref,dest,overwrite) 点击会触发下载的元素并保存"
         "(默认到会话临时区 .tmp/<会话>/main/browser-downloads/,给 dest 才写工作区);"
         "screenshot(full_page) 截图给视觉模型;close 关闭窗口。"
@@ -1420,7 +1513,8 @@ def _run_action(action: str, sid: str, timeout: float = 60.0, **kwargs) -> str:
             },
             "key": {
                 "type": "string",
-                "description": "press 用:按键名,如 Enter、Tab、Escape、Control+A",
+                "description": "press 用:按键名或组合键,用 Playwright 键名,"
+                               "如 Enter、Tab、Escape、Control+A(小写 ctrl+a 也认)",
             },
             "direction": {
                 "type": "string",
@@ -1433,7 +1527,8 @@ def _run_action(action: str, sid: str, timeout: float = 60.0, **kwargs) -> str:
             },
             "tab": {
                 "type": "integer",
-                "description": "switch 用:标签页编号(从 tabs 得到,从 0 开始)",
+                "description": "switch / close_tab 用:标签页编号(从 tabs 得到,从 0 开始;"
+                               "close_tab 省略则关当前页)",
             },
             "path": {
                 "type": "string",
@@ -1566,9 +1661,11 @@ def browser(action: str, url: str = "", ref: str = "", value: str = "",
                     from ..core import scratch_dir
                     dest_dir = str(scratch_dir(sid, "main") / "browser-downloads")
         elif action == "press":
-            key = (key or "").strip()
-            if not _KEY_RE.match(key):
-                raise ValueError("key 只能是一个按键名或组合键,如 Enter、Tab、Control+A")
+            raw_key = (key or "").strip()
+            if not _KEY_RE.match(raw_key):
+                raise ValueError(
+                    "key 只能是一个按键名或组合键,如 Enter、Tab、Control+A")
+            key = _normalize_key(raw_key)
         elif action == "scroll":
             direction = (direction or "down").lower()
             if direction not in ("down", "up"):
@@ -1582,6 +1679,11 @@ def browser(action: str, url: str = "", ref: str = "", value: str = "",
             tab = int(tab)
             if tab < 0:
                 raise ValueError("tab 不能是负数")
+        elif action == "close_tab":
+            if tab is not None:
+                tab = int(tab)
+                if tab < 0:
+                    raise ValueError("tab 不能是负数")
 
         if action == "close":
             close_all()
@@ -1610,6 +1712,8 @@ def browser(action: str, url: str = "", ref: str = "", value: str = "",
             result = _run_action("tabs", sid)
         elif action == "switch":
             result = _run_action("switch", sid, tab=tab)
+        elif action == "close_tab":
+            result = _run_action("close_tab", sid, tab=tab)
         elif action == "upload":
             result = _run_action("upload", sid, ref=ref, full_path=path_resolved)
         elif action == "download":
@@ -1642,6 +1746,9 @@ def browser(action: str, url: str = "", ref: str = "", value: str = "",
                 entry["url"] = worker.last_url[:500]
             if ref and getattr(worker, "last_ref_name", ""):
                 entry["name"] = worker.last_ref_name[:80]
+            if (action == "close_tab" and entry.get("tab") is None
+                    and getattr(worker, "last_tab", None) is not None):
+                entry["tab"] = worker.last_tab
             if action == "download" and getattr(worker, "last_download_path", ""):
                 try:
                     from ..core import ROOT

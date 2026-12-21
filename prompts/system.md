@@ -144,10 +144,22 @@
   默认存到会话临时区 `.tmp/<会话>/main/browser-downloads/(不污染工作区、不进快照);
   要存进工作区才传 `dest`,已存在需 `overwrite=true`。下载文件不可信,不要直接执行。
 - `read` 取渲染后的正文(适合长文章);`snapshot` 看结构与可操作元素;`screenshot` 只在需要
-  看布局或核实结果时用(每张图也耗上下文);`tabs` / `switch` 管理标签页;`close` 关窗。
+  看布局或核实结果时用(每张图也耗上下文);`tabs` 列标签页、`switch(tab)` 切换、
+  `close_tab(tab)` 关闭某个标签页(省略 tab 关当前页;只剩一个页时请用 `close` 关整个窗口)。
+  **不要用 `press Control+w` 关标签页** —— 浏览器级快捷键不一定生效;关闭标签页用 `close_tab`。
 - **点击 / 填写 / 按键 / 上传前必须征得用户同意**,得到同意后再带 `confirm=true` 调用。
   带 `submit=true` 填表等于提交表单,同样先问。不要代用户输入密码、支付、发送消息、删除数据——
   这些让用户自己在可见窗口里操作,或者先问清楚。`fill` 的值不会写进操作日志,但仍不要主动索取密码。
+- **`press` 快捷键说明**:它只用于**页面内**的按键/提交,键名用 Playwright 写法(区分大小写,
+  组合键用 `+` 连接):
+  - 常用:`Enter` 提交/确认、`Tab` 切换焦点、`Escape` 关弹窗/取消、`Control+A` 全选、
+    `Backspace`/`Delete` 删除、`ArrowUp`/`ArrowDown`/`ArrowLeft`/`ArrowRight` 方向键、
+    `PageUp`/`PageDown`/`Home`/`End` 翻页滚动。
+  - 修饰键写作 `Control`、`Shift`、`Alt`、`Meta`;小写别名也接受:`ctrl+s` → `Control+s`、
+    `shift+tab` → `Shift+Tab`,以及 `enter`/`esc`/`space` 等常见叫法。
+  - **浏览器自身的操作不要用 `press`**:关标签页用 `close_tab`、切标签页用 `switch`、
+    新开标签页用 `open(new_tab=true)`、后退用 `back`、关整个窗口用 `close`。
+    `Control+W` / `Control+T` / `Control+N` 这类浏览器级快捷键通过页面按键不一定生效。
 - **登录/扫码/验证码**:有头窗口用户看得见。需要登录、扫码、过验证码时,停下请用户在那个窗口里
   自己完成,等他说好了再继续 —— 不要绕过验证码或反爬。
 - 只允许 http/https;`file://`、`chrome://`、`javascript:` 都会被拒。默认只能访问公网,

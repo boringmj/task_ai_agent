@@ -189,7 +189,7 @@ token 预算做确定性收缩(摘掉旧工具输出、截断超长消息,不调
 | **子 agent** (5) | `dispatch_task` `task_status` `finish_task` `resume_task`(仅主)、`suspend`(仅子) |
 | **回收站** (4) | `delete_file` `delete_dir` `restore_file` `purge_trash`(仅主) |
 | **联网** (4) | `fetch_url`(阅读模式)`fetch_text`(原样)`web_search` `download` |
-| **浏览器** (1) | `browser`(仅主)—— 用系统已装的 Chrome/Edge 操作真实网页;独立 profile;`open` `read` `snapshot` `click` `fill` `press` `scroll` `back` `tabs` `switch` `upload` `download` `screenshot` `close`;快照支持开放 shadow DOM 与跨域 iframe |
+| **浏览器** (1) | `browser`(仅主)—— 用系统已装的 Chrome/Edge 操作真实网页;独立 profile;`open` `read` `snapshot` `click` `fill` `press` `scroll` `back` `tabs` `switch` `close_tab` `upload` `download` `screenshot` `close`;快照支持开放 shadow DOM 与跨域 iframe |
 | **记忆** (2) | `remember` `read_memory`(仅主) |
 | **桌面** (8) | `click` `type_text` `press_keys` `drag` `scroll` `move_mouse` `clear_marker` `read_clipboard`(全部仅主) |
 | **图片与屏幕** (2) | `img`、`screen`(仅主) |

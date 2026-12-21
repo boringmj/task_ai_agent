@@ -779,3 +779,61 @@ def test_download_rejects_sensitive_dest(fake_pw):
     for dest in (".env", ".git/hooks/pre-commit", ".agent/memory.md"):
         with pytest.raises(PermissionError):
             browser_mod.browser("download", ref="e1", dest=dest, confirm=True)
+
+
+def test_press_normalizes_common_key_aliases(fake_pw):
+    page = FakePage()
+    fake_pw.default_contexts = FakeContext([page])
+    browser_mod.browser("open", url="http://127.0.0.1:8000/", allow_private=True)
+    out = browser_mod.browser("press", key="ctrl+shift+t", confirm=True)
+    assert "已按下 Control+Shift+t" in out
+    assert page.keyboard.pressed == ["Control+Shift+t"]
+
+    browser_mod.browser("press", key="esc", confirm=True)
+    assert page.keyboard.pressed[-1] == "Escape"
+
+    with pytest.raises(ValueError):
+        browser_mod.browser("press", key="ctrl+", confirm=True)
+
+
+def test_close_tab_closes_specified_or_active_tab(fake_pw):
+    p1 = FakePage(url="http://127.0.0.1:8000/one", title="一")
+    p2 = FakePage(url="http://127.0.0.1:8000/two", title="二")
+    p3 = FakePage(url="http://127.0.0.1:8000/three", title="三")
+    fake_pw.default_contexts = FakeContext([p1, p2, p3])
+    browser_mod.browser("open", url="http://127.0.0.1:8000/one", allow_private=True)
+
+    out = browser_mod.browser("close_tab", tab=1)
+    assert "已关闭标签页 [1]" in out and "二" in out
+    assert p2.closed and not p1.closed and not p3.closed
+    assert "剩余 2 个标签页" in out
+
+    out = browser_mod.browser("close_tab")
+    assert "已关闭标签页 [0]" in out
+    assert p1.closed and not p3.closed
+    assert "剩余 1 个标签页" in out
+    entries = browser_mod.read_browser_entries(session.current_session_id())
+    assert entries[-1]["action"] == "close_tab"
+    assert entries[-1]["tab"] == 0
+
+    out = browser_mod.browser("tabs")
+    assert "三" in out and "二" not in out and "一" not in out
+
+    with pytest.raises(ValueError):
+        # 只剩一个标签页时不能用 close_tab
+        browser_mod.browser("close_tab")
+    with pytest.raises(ValueError):
+        browser_mod.browser("close_tab", tab=9)
+
+
+def test_prompt_and_schema_explain_shortcut_usage():
+    from agent import prompts
+    text = prompts.load("system")
+    for token in ("press", "Control+A", "ctrl+s", "close_tab", "Control+W"):
+        assert token in text
+    schema = next(t["function"] for t in registry.TOOLS
+                  if t["function"]["name"] == "browser")
+    desc = schema["description"]
+    assert "Control+A" in desc and "close_tab" in desc
+    key_desc = schema["parameters"]["properties"]["key"]["description"]
+    assert "Control+A" in key_desc and "ctrl+a" in key_desc
