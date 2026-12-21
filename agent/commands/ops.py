@@ -121,6 +121,8 @@ def cmd_ops(c: Context) -> str:
                 head += f" ({b.get('name')})"
             if b.get("tab") is not None:
                 head += f"  tab={b.get('tab')}"
+            if b.get("path"):
+                head += f"  -> {b.get('path')}"
             if not b.get("ok", True):
                 head += f"  失败:{b.get('err', '')}"
             lines.append(head)

@@ -137,7 +137,12 @@
 需要 JS 渲染的 SPA、登录后的页面、翻页、填表、点击、上传工作区文件。
 
 - **先看元素再操作**:`open` 或 `snapshot` 会列出可交互元素及 `ref`(如 `e3`),再对 `ref` 调
-  `click` / `fill` / `upload`。**页面变化后旧 `ref` 会失效**,要重新 `snapshot`。
+  `click` / `fill` / `upload` / `download`。**页面变化后旧 `ref` 会失效**,要重新 `snapshot`。
+  `snapshot` 会进入开放 shadow DOM 和同源/跨域 iframe;子框架里的引用形如 `f1e3`,
+  操作方式一样。
+- **下载**:点会触发下载的链接/按钮用 `download(ref)`(同样要 `confirm=true`),不要用 `click`。
+  默认存到会话临时区 `.tmp/<会话>/main/browser-downloads/(不污染工作区、不进快照);
+  要存进工作区才传 `dest`,已存在需 `overwrite=true`。下载文件不可信,不要直接执行。
 - `read` 取渲染后的正文(适合长文章);`snapshot` 看结构与可操作元素;`screenshot` 只在需要
   看布局或核实结果时用(每张图也耗上下文);`tabs` / `switch` 管理标签页;`close` 关窗。
 - **点击 / 填写 / 按键 / 上传前必须征得用户同意**,得到同意后再带 `confirm=true` 调用。

@@ -777,6 +777,15 @@ def _bootstrap_session() -> tuple[list[dict], str]:
         messages.append(_restore_notice(len(dialogue)))
     atexit.register(_on_exit)
     _cleanup_trash_on_start()
+    # 上次被强杀/崩溃留下的孤儿浏览器(命令行带本项目的 profile 路径)会锁住 profile,
+    # 启动时先清掉 —— 只杀命令行里带我们 profile 的进程,不碰用户自己的浏览器。
+    try:
+        from .tools import browser as browser_tool
+        n = browser_tool.cleanup_orphans()
+        if n:
+            console.print(f"已清理 {n} 个上次残留的浏览器进程", style="dim")
+    except Exception:  # noqa: BLE001 - 清理失败不该挡住启动
+        pass
     # 预处理 Docker 健康状态(非阻断):可用则做残留清理,不可用仅警告,agent 照常启动
     ok, msg = docker_health()
     if ok:

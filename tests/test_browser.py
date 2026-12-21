@@ -10,6 +10,7 @@ import base64
 import io
 import json
 import re
+from pathlib import Path
 
 import pytest
 
@@ -44,7 +45,7 @@ class FakeLocator:
     def __init__(self, page, ref: str):
         self.page = page
         self.ref = ref
-        self.index = int(ref[1:]) - 1
+        self.index = int(re.search(r"e(\d+)$", ref).group(1)) - 1
 
     def _item(self):
         if 0 <= self.index < len(self.page.items):
@@ -96,6 +97,57 @@ class FakeLocator:
         return None
 
 
+class FakeDownload:
+    def __init__(self, filename: str, data: bytes = b"PDF", failure=None):
+        self.suggested_filename = filename
+        self._data = data
+        self._failure = failure
+        self._path = None
+        self.deleted = False
+
+    def failure(self):
+        return self._failure
+
+    def path(self):
+        if self._path is None:
+            import tempfile
+            fd, name = tempfile.mkstemp(prefix="fake-dl-")
+            import os
+            os.close(fd)
+            Path(name).write_bytes(self._data)
+            self._path = Path(name)
+        return str(self._path)
+
+    def save_as(self, path: str):
+        Path(path).write_bytes(self._data)
+
+    def delete(self):
+        self.deleted = True
+        if self._path is not None:
+            try:
+                self._path.unlink()
+            except OSError:
+                pass
+
+
+class _ExpectDownload:
+    def __init__(self, page):
+        self.page = page
+        self.value = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        if exc_type is None and self.value is None:
+            dl = self.page.next_download
+            self.page.next_download = None
+            if dl is None:
+                raise RuntimeError("no download started")
+            self.value = dl
+        return False
+
+
 class FakePage:
     def __init__(self, url: str = "about:blank", title: str = ""):
         self.url = url
@@ -110,6 +162,19 @@ class FakePage:
         self.on_key = None
         self.goto_calls: list[str] = []
         self.brought_to_front = 0
+        self._frames = None
+        self.next_download = None
+
+    @property
+    def frames(self):
+        return self._frames if self._frames is not None else [self]
+
+    @property
+    def main_frame(self):
+        return self
+
+    def expect_download(self, timeout=None):
+        return _ExpectDownload(self)
 
     def title(self) -> str:
         return self._title
@@ -152,17 +217,20 @@ class FakePage:
         return _tiny_png()
 
     def locator(self, selector: str):
-        m = re.search(r'data-agent-ref="(e\d+)"', selector)
+        m = re.search(r'data-agent-ref="([f\d]*e\d+)"', selector)
         if not m:
             raise AssertionError(f"意外的 selector:{selector}")
         return FakeLocator(self, m.group(1))
 
     def evaluate(self, script: str, arg=None):
         if script == browser_mod._SNAPSHOT_JS:
+            opts = arg if isinstance(arg, dict) else {}
+            max_refs = int(opts.get("maxRefs", 200) or 200)
+            prefix = opts.get("prefix", "") or ""
             out = []
-            for i, item in enumerate(self.items):
+            for i, item in enumerate(self.items[:max_refs]):
                 out.append({
-                    "ref": f"e{i + 1}",
+                    "ref": f"{prefix}e{i + 1}",
                     "role": item.get("role", "button"),
                     "name": item.get("name", ""),
                     "value": item.get("value", ""),
@@ -177,8 +245,8 @@ class FakePage:
                              "scrollY": self.scroll_y, "docH": 2400},
                 "items": out,
                 "text": list(self.text_lines),
-                "truncated": False,
-                "total": len(out),
+                "truncated": len(self.items) > len(out),
+                "total": len(self.items),
             }
         if script == browser_mod._SETTLE_JS:
             self.scroll_y = max(0, self.scroll_y + int(arg or 0))
@@ -235,6 +303,8 @@ class FakePW:
 def fake_pw(monkeypatch):
     pw = FakePW()
     monkeypatch.setattr(browser_mod, "_start_playwright", lambda: pw)
+    # 测试不跑 PowerShell 进程枚举(慢,而且不该碰宿主机上的真实浏览器)
+    monkeypatch.setattr(browser_mod, "_list_profile_processes", lambda p: [])
     yield pw
     browser_mod.close_all()
 
@@ -255,7 +325,8 @@ def test_browser_is_main_only_and_long_running():
     schema = next(t["function"] for t in registry.TOOLS
                   if t["function"]["name"] == "browser")
     assert schema["parameters"]["required"] == ["action"]
-    for action in ("open", "snapshot", "click", "fill", "upload", "screenshot"):
+    for action in ("open", "snapshot", "click", "fill", "upload", "download",
+                   "screenshot"):
         assert action in schema["parameters"]["properties"]["action"]["enum"]
 
 
@@ -296,7 +367,7 @@ def test_launch_uses_system_chrome_with_independent_profile(fake_pw):
     call = fake_pw.launch_calls[0]
     assert call["channel"] == "chrome"
     assert call["headless"] is False
-    assert call["accept_downloads"] is False
+    assert call["accept_downloads"] is True
     sid = session.current_session_id()
     assert sid in call["user_data_dir"]
     assert call["user_data_dir"].endswith("profile")
@@ -521,3 +592,189 @@ def test_cancel_event_interrupts_browser_wait_and_sets_note():
             browser_mod._wait_future(fut, me, timeout=5)
     assert "已取消" in me.cancel_note
     assert me.cancel is None
+
+
+def test_snapshot_and_fill_reach_cross_origin_iframe(fake_pw):
+    main = FakePage(url="http://127.0.0.1:8000/", title="主页")
+    main.items = [{"tag": "button", "role": "button", "name": "主按钮"}]
+    child = FakePage(url="http://other.example/frame", title="子页")
+    child.items = [{"tag": "input", "role": "textbox", "name": "子框架输入框",
+                    "value": ""}]
+    main._frames = [main, child]
+    fake_pw.default_contexts = FakeContext([main])
+
+    out = browser_mod.browser("open", url="http://127.0.0.1:8000/", allow_private=True)
+    assert "子框架 f1: 子页  http://other.example/frame" in out
+    assert "e1 [button] 主按钮" in out
+    assert "f1e1 [textbox] 子框架输入框" in out
+
+    out = browser_mod.browser("fill", ref="f1e1", value="跨域填入", confirm=True)
+    assert "填入 4 个字符" in out
+    assert child.items[0]["value"] == "跨域填入"
+
+
+def test_snapshot_script_walks_open_shadow_roots():
+    js = browser_mod._SNAPSHOT_JS
+    assert "el.shadowRoot" in js
+    assert "clearRefs(el.shadowRoot)" in js
+    assert "scan(el.shadowRoot)" in js
+
+
+def test_download_requires_confirm(fake_pw):
+    page = FakePage()
+    page.items = [{"tag": "a", "role": "link", "name": "下载"}]
+    fake_pw.default_contexts = FakeContext([page])
+    browser_mod.browser("open", url="http://127.0.0.1:8000/", allow_private=True)
+    out = browser_mod.browser("download", ref="e1", confirm=False)
+    assert "confirm=true" in out
+    assert page.next_download is None
+
+
+def test_download_defaults_to_session_scratch(fake_pw):
+    from agent.core import scratch_dir
+    page = FakePage()
+    page.items = [{"tag": "a", "role": "link", "name": "下载报告"}]
+    fake_pw.default_contexts = FakeContext([page])
+    browser_mod.browser("open", url="http://127.0.0.1:8000/", allow_private=True)
+    page.next_download = FakeDownload("报告 1?.pdf", b"%PDF-1.4 hello")
+
+    out = browser_mod.browser("download", ref="e1", confirm=True)
+    sid = session.current_session_id()
+    target = scratch_dir(sid, "main") / "browser-downloads" / "报告 1_.pdf"
+    assert target.exists()
+    assert target.read_bytes() == b"%PDF-1.4 hello"
+    assert "已下载" in out and ".tmp/" in out
+    assert "下载的文件不可信" in out
+
+    # 同名再来一次不覆盖,自动加 (1)
+    page.next_download = FakeDownload("报告 1?.pdf", b"second")
+    browser_mod.browser("download", ref="e1", confirm=True)
+    assert (target.parent / "报告 1_ (1).pdf").read_bytes() == b"second"
+
+    entries = browser_mod.read_browser_entries(sid)
+    assert entries[-1]["action"] == "download"
+    assert entries[-1]["path"].endswith("browser-downloads/报告 1_ (1).pdf")
+
+
+def test_download_explicit_dest_overwrite_and_snapshot(fake_pw, monkeypatch):
+    from agent import snapshot
+    from agent.core import ROOT
+    monkeypatch.setattr(snapshot, "pre_turn", lambda *a, **k: None)
+    page = FakePage()
+    page.items = [{"tag": "a", "role": "link", "name": "下载"}]
+    fake_pw.default_contexts = FakeContext([page])
+    browser_mod.browser("open", url="http://127.0.0.1:8000/", allow_private=True)
+
+    me = ctx.AgentCtx(role="main")
+    me.file_ops_this_turn = False
+    page.next_download = FakeDownload("x.bin", b"abc")
+    with ctx.use(me):
+        out = browser_mod.browser("download", ref="e1", dest="reports/dl.bin",
+                                  confirm=True)
+    assert "reports/dl.bin" in out
+    assert (ROOT / "reports/dl.bin").read_bytes() == b"abc"
+    assert me.file_ops_this_turn is True, "显式写工作区要纳入本轮快照"
+
+    page.next_download = FakeDownload("x.bin", b"new")
+    with ctx.use(me), pytest.raises(FileExistsError):
+        browser_mod.browser("download", ref="e1", dest="reports/dl.bin",
+                            confirm=True)
+
+    page.next_download = FakeDownload("x.bin", b"new")
+    with ctx.use(me):
+        browser_mod.browser("download", ref="e1", dest="reports/dl.bin",
+                            overwrite=True, confirm=True)
+    assert (ROOT / "reports/dl.bin").read_bytes() == b"new"
+
+
+def test_download_size_limit_and_failure(fake_pw, monkeypatch):
+    page = FakePage()
+    page.items = [{"tag": "a", "role": "link", "name": "下载"}]
+    fake_pw.default_contexts = FakeContext([page])
+    browser_mod.browser("open", url="http://127.0.0.1:8000/", allow_private=True)
+    monkeypatch.setattr(browser_mod, "BROWSER_DOWNLOAD_MAX_BYTES", 5)
+    page.next_download = FakeDownload("big.bin", b"0123456789")
+    with pytest.raises(ValueError):
+        browser_mod.browser("download", ref="e1", confirm=True)
+    from agent.core import scratch_dir
+    sid = session.current_session_id()
+    assert not (scratch_dir(sid, "main") / "browser-downloads" / "big.bin").exists()
+
+    monkeypatch.setattr(browser_mod, "BROWSER_DOWNLOAD_MAX_BYTES", 1000)
+    page.next_download = FakeDownload("x.bin", b"", failure="canceled")
+    with pytest.raises(RuntimeError):
+        browser_mod.browser("download", ref="e1", confirm=True)
+
+
+def test_safe_download_name():
+    assert browser_mod._safe_download_name("../../etc/passwd") == "passwd"
+    assert browser_mod._safe_download_name("报告?.pdf") == "报告_.pdf"
+    assert browser_mod._safe_download_name("CON.txt") == "_CON.txt"
+    assert browser_mod._safe_download_name("") == "download.bin"
+
+
+def test_cleanup_profile_orphans_kills_only_profile_processes(monkeypatch, tmp_path):
+    monkeypatch.setattr(browser_mod, "STATE_DIR", tmp_path)
+    sid = "abc123"
+    profile = browser_mod._profile_dir(sid)
+    profile.mkdir(parents=True)
+    listed, killed = [], []
+    monkeypatch.setattr(browser_mod, "_list_profile_processes",
+                        lambda p: listed.append(p) or [101, 202])
+    monkeypatch.setattr(browser_mod, "_kill_process_tree",
+                        lambda pid: killed.append(pid) or True)
+    monkeypatch.setattr(browser_mod, "_session_owner_pid", lambda s: 0)
+    assert browser_mod._cleanup_profile_orphans(sid) == 2
+    assert listed == [profile]
+    assert killed == [101, 202]
+
+
+def test_cleanup_profile_orphans_skips_other_live_owner(monkeypatch, tmp_path):
+    monkeypatch.setattr(browser_mod, "STATE_DIR", tmp_path)
+    sid = "abc456"
+    browser_mod._profile_dir(sid).mkdir(parents=True)
+    listed = []
+    monkeypatch.setattr(browser_mod, "_list_profile_processes",
+                        lambda p: listed.append(p) or [303])
+    monkeypatch.setattr(browser_mod, "_session_owner_pid", lambda s: 999999)
+    from agent import session as session_mod
+    monkeypatch.setattr(session_mod, "pid_alive", lambda pid: True)
+    assert browser_mod._cleanup_profile_orphans(sid) == 0
+    assert listed == [], "别的活着的 agent 占着这个会话,不能动它的浏览器"
+
+
+def test_cleanup_orphans_scans_once_and_respects_protection(monkeypatch, tmp_path):
+    monkeypatch.setattr(browser_mod, "STATE_DIR", tmp_path)
+    p1 = browser_mod._profile_dir("sid1")
+    p2 = browser_mod._profile_dir("sid2")
+    p1.mkdir(parents=True)
+    p2.mkdir(parents=True)
+    scanned = []
+
+    def fake_procs():
+        scanned.append(1)
+        return [
+            (101, f"chrome.exe --user-data-dir={p1}"),
+            (102, f"msedge.exe --user-data-dir={p2}"),
+            (103, "chrome.exe --user-data-dir=C:/Users/me/Chrome"),
+        ]
+
+    killed = []
+    monkeypatch.setattr(browser_mod, "_list_browser_processes", fake_procs)
+    monkeypatch.setattr(browser_mod, "_profile_protected",
+                        lambda sid: sid == "sid2")
+    monkeypatch.setattr(browser_mod, "_kill_process_tree",
+                        lambda pid: killed.append(pid) or True)
+    assert browser_mod.cleanup_orphans() == 1
+    assert scanned == [1], "进程表只该查一次"
+    assert killed == [101], "被别的 agent 用着的 profile 不能动"
+
+
+def test_download_rejects_sensitive_dest(fake_pw):
+    page = FakePage()
+    page.items = [{"tag": "a", "role": "link", "name": "下载"}]
+    fake_pw.default_contexts = FakeContext([page])
+    browser_mod.browser("open", url="http://127.0.0.1:8000/", allow_private=True)
+    for dest in (".env", ".git/hooks/pre-commit", ".agent/memory.md"):
+        with pytest.raises(PermissionError):
+            browser_mod.browser("download", ref="e1", dest=dest, confirm=True)

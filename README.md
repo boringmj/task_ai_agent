@@ -189,7 +189,7 @@ token 预算做确定性收缩(摘掉旧工具输出、截断超长消息,不调
 | **子 agent** (5) | `dispatch_task` `task_status` `finish_task` `resume_task`(仅主)、`suspend`(仅子) |
 | **回收站** (4) | `delete_file` `delete_dir` `restore_file` `purge_trash`(仅主) |
 | **联网** (4) | `fetch_url`(阅读模式)`fetch_text`(原样)`web_search` `download` |
-| **浏览器** (1) | `browser`(仅主)—— 用系统已装的 Chrome/Edge 操作真实网页;独立 profile;`open` `read` `snapshot` `click` `fill` `press` `scroll` `back` `tabs` `switch` `upload` `screenshot` `close` |
+| **浏览器** (1) | `browser`(仅主)—— 用系统已装的 Chrome/Edge 操作真实网页;独立 profile;`open` `read` `snapshot` `click` `fill` `press` `scroll` `back` `tabs` `switch` `upload` `download` `screenshot` `close`;快照支持开放 shadow DOM 与跨域 iframe |
 | **记忆** (2) | `remember` `read_memory`(仅主) |
 | **桌面** (8) | `click` `type_text` `press_keys` `drag` `scroll` `move_mouse` `clear_marker` `read_clipboard`(全部仅主) |
 | **图片与屏幕** (2) | `img`、`screen`(仅主) |
@@ -276,6 +276,7 @@ token 预算做确定性收缩(摘掉旧工具输出、截断超长消息,不调
 | `BROWSER_ALLOW_PRIVATE` | `0` | 是否默认允许 localhost/内网地址;也可在单次 `open` 里传 `allow_private=true` |
 | `BROWSER_READ_MAX_CHARS` / `BROWSER_SNAPSHOT_MAX_CHARS` | `40000` / `8000` | `read` 正文上限 / `snapshot` 文本上限 |
 | `BROWSER_SNAPSHOT_MAX_REFS` | `200` | `snapshot` 最多列出的可交互元素数 |
+| `BROWSER_DOWNLOAD_MAX_BYTES` / `BROWSER_DOWNLOAD_TIMEOUT` | `104857600` / `300` | 单次下载字节上限(默认 100MB)/ 下载动作等待上限(秒) |
 | `MAX_FETCH_CHARS` | `200000` | `fetch_text`(原样抓取)的文本上限;比旧版的 3MB 小得多,避免一次撑爆上下文 |
 | `DOCKER_IMAGE` | `python:3.11-slim` | 容器镜像 |
 | `DOCKER_CMD_TIMEOUT` | `180` | 容器里一条命令的默认时限(秒);也能在调用里传 `timeout` 临时放宽 |
@@ -347,8 +348,10 @@ cookie、书签、密码、扩展,但**本身等价于这一场会话的登录�
 导航只放行 http/https(`file://`、`chrome://`、`javascript:` 等直接拒绝),主框架默认只允许公网
 地址(localhost/内网要显式 `allow_private=true`),跳转后的最终 URL 也会复核。**诚实边界**:
 页面里的 JS/子资源仍可能去访问内网地址,主框架检查挡不住这个,要彻底隔离得上过滤代理或 VM。
-网页标题/正文/快照都按不可信外部资料套边界;点击/填写/按键/上传要 `confirm=true`(先问用户),
+网页标题/正文/快照都按不可信外部资料套边界;点击/填写/按键/上传/下载要 `confirm=true`(先问用户),
 上传只允许工作区里非敏感文件(`.env`、`.git/`、`.agent/`、`.trash/`、`.tmp/` 拒绝)。
+下载默认进会话临时区 `.tmp/<会话>/main/browser-downloads/`(不进 `/snap`),显式 `dest` 才写工作区并
+纳入快照;下载的文件不可信,不要直接执行。启动时会清理命令行带本项目 profile 路径的孤儿浏览器进程。
 浏览器动作单独记在 `sessions/<会话>/browser.jsonl`(`fill` 不记输入内容),`/ops` 会附带显示。
 
 git 的**钩子**与**过滤器**本质上是「配置文件里写了一条要执行的命令」,而那些命令由
