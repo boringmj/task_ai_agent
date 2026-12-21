@@ -168,15 +168,17 @@ def _call_model(messages: list[dict], model: str):
     """单独一层,方便测试替掉(不花真钱、也不依赖网络)。"""
     from ..core import client
     from ..llm import _record_usage, session_headers
-    resp = client.chat.completions.create(
+    # 关掉 SDK 自动重试:重试策略由 REVIEW_ATTEMPTS 统一管,否则单轮超时会被
+    # SDK 的 3 次尝试放大成 3 倍,3 分钟的上限会变成 9 分钟、两轮 18 分钟。
+    # **max_retries 不是 create() 的参数**(传进去会 TypeError),要用
+    # with_options 在客户端副本上设 —— 别改回 create(max_retries=0)。
+    retry_free = client.with_options(max_retries=0)
+    resp = retry_free.chat.completions.create(
         model=model,
         messages=messages,
         temperature=0,
         max_tokens=REVIEW_MAX_TOKENS,
         timeout=REVIEW_TIMEOUT,
-        # 关掉 SDK 自动重试:重试策略由 REVIEW_ATTEMPTS 统一管,否则单轮超时会被
-        # SDK 的 3 次尝试放大成 3 倍,3 分钟的上限会变成 9 分钟、两轮 18 分钟。
-        max_retries=0,
         extra_headers=session_headers(),
     )
     # 审查请求也是真花的钱:记在**发起它的那个 agent** 头上(审查常跑在复制出来的
@@ -273,7 +275,9 @@ def review(command: str, purpose: str, cwd: Path, env: Envelope,
             resp = _call_model(messages, model)
             text = (resp.choices[0].message.content or "").strip()
         except Exception as exc:  # noqa: BLE001 - 审查失败不能放行
-            last_error = f"审查器不可用({type(exc).__name__})"
+            detail = " ".join(str(exc).split())[:120]
+            last_error = f"审查器不可用({type(exc).__name__}" + (
+                f": {detail})" if detail else ")")
             continue
         if not text:
             last_error = "审查器返回了空内容"

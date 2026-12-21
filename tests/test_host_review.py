@@ -170,19 +170,37 @@ def test_placeholder_in_user_text_is_not_expanded():
 
 
 def test_call_model_disables_sdk_retries(monkeypatch):
-    """单轮等待只受 REVIEW_TIMEOUT 约束,不该被 SDK 自动重试放大成数倍。"""
+    """单轮等待只受 REVIEW_TIMEOUT 约束,不该被 SDK 自动重试放大成数倍。
+
+    **max_retries 必须走 with_options,不能塞进 create()** —— 真实 OpenAI SDK
+    的 completions.create() 不接受这个关键字,传了会每次审查都 TypeError。
+    """
     captured = {}
+    options = {}
 
     class _Completions:
-        def create(self, **kwargs):
-            captured.update(kwargs)
+        # 故意复刻真实 SDK 的必填关键字(没有 **kwargs、没有 max_retries):
+        # 如果实现又把 max_retries 塞进 create,这里就会直接 TypeError。
+        def create(self, *, model, messages, temperature, max_tokens, timeout,
+                   extra_headers):
+            captured.update(model=model, messages=messages, temperature=temperature,
+                            max_tokens=max_tokens, timeout=timeout,
+                            extra_headers=extra_headers)
             return _Resp("{}")
 
+    class _Client:
+        def __init__(self):
+            self.chat = SimpleNamespace(completions=_Completions())
+
+        def with_options(self, **kwargs):
+            options.update(kwargs)
+            return self
+
     from agent import core
-    monkeypatch.setattr(core, "client", SimpleNamespace(
-        chat=SimpleNamespace(completions=_Completions())))
+    monkeypatch.setattr(core, "client", _Client())
     R._call_model([{"role": "user", "content": "x"}], "m")
-    assert captured["max_retries"] == 0
+    assert options == {"max_retries": 0}
+    assert "max_retries" not in captured
     assert captured["timeout"] == R.REVIEW_TIMEOUT
 
 
