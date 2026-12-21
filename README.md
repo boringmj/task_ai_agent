@@ -189,7 +189,7 @@ token 预算做确定性收缩(摘掉旧工具输出、截断超长消息,不调
 | **子 agent** (5) | `dispatch_task` `task_status` `finish_task` `resume_task`(仅主)、`suspend`(仅子) |
 | **回收站** (4) | `delete_file` `delete_dir` `restore_file` `purge_trash`(仅主) |
 | **联网** (4) | `fetch_url`(阅读模式)`fetch_text`(原样)`web_search` `download` |
-| **浏览器** (1) | `browser`(仅主)—— 用系统已装的 Chrome/Edge 操作真实网页;独立 profile;`open` `read` `snapshot` `click` `fill` `press` `scroll` `back` `tabs` `switch` `close_tab` `upload` `download` `screenshot` `close`;快照支持开放 shadow DOM 与跨域 iframe |
+| **浏览器** (1) | `browser`(仅主)—— 用系统已装的 Chrome/Edge 操作真实网页;独立 profile;`open` `read` `snapshot` `pick` `click` `fill` `press` `scroll` `back` `tabs` `switch` `close_tab` `upload` `download` `screenshot` `close`;快照支持开放 shadow DOM 与跨域 iframe;`pick` 让用户在可见窗口点选元素并回传选择器/属性/HTML |
 | **记忆** (2) | `remember` `read_memory`(仅主) |
 | **桌面** (8) | `click` `type_text` `press_keys` `drag` `scroll` `move_mouse` `clear_marker` `read_clipboard`(全部仅主) |
 | **图片与屏幕** (2) | `img`、`screen`(仅主) |
@@ -277,6 +277,7 @@ token 预算做确定性收缩(摘掉旧工具输出、截断超长消息,不调
 | `BROWSER_READ_MAX_CHARS` / `BROWSER_SNAPSHOT_MAX_CHARS` | `40000` / `8000` | `read` 正文上限 / `snapshot` 文本上限 |
 | `BROWSER_SNAPSHOT_MAX_REFS` | `200` | `snapshot` 最多列出的可交互元素数 |
 | `BROWSER_DOWNLOAD_MAX_BYTES` / `BROWSER_DOWNLOAD_TIMEOUT` | `104857600` / `300` | 单次下载字节上限(默认 100MB)/ 下载动作等待上限(秒) |
+| `BROWSER_PICK_TIMEOUT` | `120` | `pick` 等用户在浏览器里点选元素的时长(秒),Esc/Ctrl+C 可提前取消 |
 | `MAX_FETCH_CHARS` | `200000` | `fetch_text`(原样抓取)的文本上限;比旧版的 3MB 小得多,避免一次撑爆上下文 |
 | `DOCKER_IMAGE` | `python:3.11-slim` | 容器镜像 |
 | `DOCKER_CMD_TIMEOUT` | `180` | 容器里一条命令的默认时限(秒);也能在调用里传 `timeout` 临时放宽 |

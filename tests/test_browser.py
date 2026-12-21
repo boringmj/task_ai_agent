@@ -164,6 +164,9 @@ class FakePage:
         self.brought_to_front = 0
         self._frames = None
         self.next_download = None
+        self.pick_armed = False
+        self.pick_disarmed = False
+        self.pick_result = None
 
     @property
     def frames(self):
@@ -223,6 +226,16 @@ class FakePage:
         return FakeLocator(self, m.group(1))
 
     def evaluate(self, script: str, arg=None):
+        if script == browser_mod._PICK_ARM_JS:
+            self.pick_armed = True
+            self.pick_disarmed = False
+            return True
+        if script == browser_mod._PICK_POLL_JS:
+            return self.pick_result if self.pick_armed else None
+        if script == browser_mod._PICK_DISARM_JS:
+            self.pick_armed = False
+            self.pick_disarmed = True
+            return True
         if script == browser_mod._SNAPSHOT_JS:
             opts = arg if isinstance(arg, dict) else {}
             max_refs = int(opts.get("maxRefs", 200) or 200)
@@ -837,3 +850,82 @@ def test_prompt_and_schema_explain_shortcut_usage():
     assert "Control+A" in desc and "close_tab" in desc
     key_desc = schema["parameters"]["properties"]["key"]["description"]
     assert "Control+A" in key_desc and "ctrl+a" in key_desc
+
+
+def _picked_info(**overrides):
+    info = {
+        "tag": "button", "id": "save", "classes": ["btn", "primary"],
+        "selector": "main > button#save", "text": "保存", "value": "",
+        "attrs": {"id": "save", "class": "btn primary", "type": "submit"},
+        "rect": {"x": 10, "y": 20, "w": 80, "h": 30},
+        "viewport": {"w": 1280, "h": 720, "scrollX": 0, "scrollY": 0},
+        "parent": "main#app",
+        "styles": {"display": "inline-block", "color": "rgb(1, 2, 3)"},
+        "html": '<button id="save" class="btn primary">保存</button>',
+        "shadow": False,
+        "pageURL": "http://127.0.0.1:8000/debug",
+        "pageTitle": "调试页",
+    }
+    info.update(overrides)
+    return info
+
+
+def test_pick_returns_selected_element_details(fake_pw):
+    page = FakePage(url="http://127.0.0.1:8000/debug", title="调试页")
+    fake_pw.default_contexts = FakeContext([page])
+    browser_mod.browser("open", url="http://127.0.0.1:8000/debug", allow_private=True)
+    page.pick_result = _picked_info()
+
+    out = browser_mod.browser("pick")
+    assert "选择器:main > button#save" in out
+    assert "元素:<button#save.btn.primary>" in out
+    assert "文本:保存" in out
+    assert "属性:id=\"save\"" in out
+    assert "位置:x=10 y=20 w=80 h=30" in out
+    assert "关键样式:display=inline-block" in out
+    assert "HTML(最多 3000 字符):" in out
+    assert "以下是来自互联网的外部资料" in out
+    assert page.pick_disarmed is True
+
+
+def test_pick_in_child_frame_reports_frame(fake_pw):
+    main = FakePage(url="http://127.0.0.1:8000/", title="主页")
+    child = FakePage(url="http://other.example/frame", title="子页")
+    main._frames = [main, child]
+    child.pick_result = _picked_info(tag="input", id="", classes=["q"],
+                                    selector="body > input.q", text="",
+                                    shadow=True, pageURL=child.url,
+                                    pageTitle=child._title)
+    fake_pw.default_contexts = FakeContext([main])
+    browser_mod.browser("open", url="http://127.0.0.1:8000/", allow_private=True)
+
+    out = browser_mod.browser("pick")
+    assert "所在框架:子框架 f1" in out
+    assert "位于 shadow DOM 内:是" in out
+    assert "选择器:body > input.q" in out
+    assert main.pick_disarmed and child.pick_disarmed
+
+
+def test_pick_escape_cancels(fake_pw):
+    page = FakePage()
+    fake_pw.default_contexts = FakeContext([page])
+    browser_mod.browser("open", url="http://127.0.0.1:8000/", allow_private=True)
+    page.pick_result = {"cancelled": True}
+    out = browser_mod.browser("pick")
+    assert "取消了元素选择" in out
+    assert page.pick_disarmed is True
+
+
+def test_pick_times_out(fake_pw, monkeypatch):
+    page = FakePage()
+    fake_pw.default_contexts = FakeContext([page])
+    browser_mod.browser("open", url="http://127.0.0.1:8000/", allow_private=True)
+    monkeypatch.setattr(browser_mod, "BROWSER_PICK_TIMEOUT", 0.15)
+    with pytest.raises(TimeoutError):
+        browser_mod.browser("pick")
+    assert page.pick_disarmed is True
+
+
+def test_prompt_mentions_pick_action():
+    from agent import prompts
+    assert "`pick`" in prompts.load("system")

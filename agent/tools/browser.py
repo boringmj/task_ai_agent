@@ -57,11 +57,13 @@ BROWSER_NO_SANDBOX = os.environ.get("BROWSER_NO_SANDBOX", "0").strip().lower() i
 BROWSER_DOWNLOAD_MAX_BYTES = int(os.environ.get(
     "BROWSER_DOWNLOAD_MAX_BYTES", str(100 * 1024 * 1024)))
 BROWSER_DOWNLOAD_TIMEOUT = float(os.environ.get("BROWSER_DOWNLOAD_TIMEOUT", "300"))
+# pick 动作等待用户在浏览器里点选元素的时长(秒);按 Esc 或 Ctrl+C 可提前结束
+BROWSER_PICK_TIMEOUT = float(os.environ.get("BROWSER_PICK_TIMEOUT", "120"))
 # 页面操作的默认等待(毫秒),别设太长 —— 卡住时用户按 Ctrl+C 也要等它超时回来
 BROWSER_ACTION_TIMEOUT_MS = int(BROWSER_TIMEOUT * 1000)
 
 _ACTIONS = (
-    "open", "read", "snapshot", "click", "fill", "press", "scroll", "back",
+    "open", "read", "snapshot", "pick", "click", "fill", "press", "scroll", "back",
     "tabs", "switch", "close_tab", "upload", "download", "screenshot", "close",
 )
 _CONFIRM_ACTIONS = ("click", "fill", "press", "upload", "download")
@@ -425,6 +427,251 @@ _SETTLE_JS = r"""
 }
 """
 
+# ---- 元素选择器(pick):让用户在可见窗口里直接点一个元素,把它的信息交回 AI ----
+# 高亮框 + 标签 + 鼠标/键盘监听都装在当前 frame 的 document 上(跨域 iframe 由
+# Python 对每个 frame 各注入一份)。点击用 mousedown 捕获并吞掉后续 click/mouseup,
+# 保证「点选元素」不会触发页面自己的跳转或按钮逻辑。shadow DOM 用 composedPath
+# 找真实内部元素;封闭 shadow root 拿不到内部元素,只能选中宿主。
+_PICK_ARM_JS = r"""
+() => {
+  if (window.__agentPicker && window.__agentPicker.cleanup) {
+    try { window.__agentPicker.cleanup(); } catch (e) {}
+  }
+  document.querySelectorAll('[data-agent-picker-ui]').forEach((n) => n.remove());
+  const state = {result: null, cleanup: null};
+  window.__agentPicker = state;
+
+  const box = document.createElement('div');
+  box.setAttribute('data-agent-picker-ui', 'box');
+  Object.assign(box.style, {
+    position: 'fixed', pointerEvents: 'none', zIndex: '2147483647',
+    border: '2px solid #ff3b30', background: 'rgba(255,59,48,0.12)',
+    boxSizing: 'border-box', display: 'none', borderRadius: '2px',
+  });
+  const tag = document.createElement('div');
+  tag.setAttribute('data-agent-picker-ui', 'tag');
+  Object.assign(tag.style, {
+    position: 'fixed', pointerEvents: 'none', zIndex: '2147483647',
+    background: '#111', color: '#fff', font: '12px/16px monospace',
+    padding: '1px 5px', borderRadius: '2px', display: 'none',
+    whiteSpace: 'nowrap', maxWidth: '80vw', overflow: 'hidden',
+    textOverflow: 'ellipsis',
+  });
+  const host = document.documentElement || document.body;
+  host.appendChild(box);
+  host.appendChild(tag);
+
+  const norm = (s) => String(s || '').replace(/\s+/g, ' ').trim();
+  const esc = (s) => (window.CSS && CSS.escape)
+    ? CSS.escape(String(s))
+    : String(s).replace(/[^a-zA-Z0-9_-]/g, '\\$&');
+  const pickTarget = (ev) => {
+    const path = ev.composedPath ? ev.composedPath() : [ev.target];
+    for (const n of path) {
+      if (n && n.nodeType === 1 && !n.hasAttribute('data-agent-picker-ui')) return n;
+    }
+    return (ev.target && ev.target.nodeType === 1) ? ev.target : null;
+  };
+  const cssPath = (el) => {
+    const parts = [];
+    let cur = el;
+    let guard = 0;
+    while (cur && cur.nodeType === 1 && guard++ < 80) {
+      let part = cur.tagName.toLowerCase();
+      if (cur.id) {
+        part += '#' + esc(cur.id);
+        parts.unshift(part);
+        const root = cur.getRootNode && cur.getRootNode();
+        if (root && root.host) {
+          cur = root.host;
+          parts.unshift('>>>');
+          continue;
+        }
+        break;
+      }
+      const parent = cur.parentElement;
+      if (parent) {
+        let idx = 1;
+        for (let sib = cur.previousElementSibling; sib; sib = sib.previousElementSibling) {
+          if (sib.tagName === cur.tagName) idx += 1;
+        }
+        let total = 0;
+        for (const sib of parent.children) {
+          if (sib.tagName === cur.tagName) total += 1;
+        }
+        if (total > 1 || idx > 1) part += ':nth-of-type(' + idx + ')';
+      }
+      parts.unshift(part);
+      const root = cur.getRootNode && cur.getRootNode();
+      if (root && root.host) {
+        cur = root.host;
+        parts.unshift('>>>');
+      } else {
+        cur = parent;
+      }
+    }
+    return parts.join(' > ').replace(/ > >>> > /g, ' >>> ');
+  };
+  const describe = (el) => {
+    const rect = el.getBoundingClientRect();
+    const attrs = {};
+    for (const a of Array.from(el.attributes || [])) {
+      if (a.name === 'data-agent-ref' || a.name === 'data-agent-picker-ui') continue;
+      let v = a.value;
+      if (a.name === 'value' && (el.getAttribute('type') || '').toLowerCase() === 'password') {
+        v = '***';
+      }
+      attrs[a.name] = String(v).slice(0, 300);
+    }
+    const st = getComputedStyle(el);
+    const styles = {};
+    for (const k of ['display', 'position', 'visibility', 'opacity', 'color',
+                     'backgroundColor', 'fontSize', 'fontWeight', 'zIndex',
+                     'overflow', 'width', 'height', 'margin', 'padding']) {
+      try { styles[k] = st[k]; } catch (e) {}
+    }
+    let parent = '';
+    if (el.parentElement) {
+      parent = el.parentElement.tagName.toLowerCase();
+      if (el.parentElement.id) parent += '#' + el.parentElement.id;
+      if (el.parentElement.classList && el.parentElement.classList.length) {
+        parent += '.' + Array.from(el.parentElement.classList).slice(0, 3).join('.');
+      }
+    }
+    let value = '';
+    try {
+      const tagName = el.tagName || '';
+      if (['INPUT', 'TEXTAREA', 'SELECT'].includes(tagName) && 'value' in el) {
+        const type = (el.getAttribute('type') || '').toLowerCase();
+        value = (type === 'password' && el.value) ? '***' : String(el.value || '');
+      }
+    } catch (e) {}
+    return {
+      tag: el.tagName.toLowerCase(),
+      id: el.id || '',
+      classes: Array.from(el.classList || []),
+      selector: cssPath(el),
+      text: norm(el.innerText || el.textContent || '').slice(0, 400),
+      value: value.slice(0, 200),
+      attrs,
+      rect: {
+        x: Math.round(rect.left + (window.scrollX || 0)),
+        y: Math.round(rect.top + (window.scrollY || 0)),
+        w: Math.round(rect.width),
+        h: Math.round(rect.height),
+      },
+      viewport: {
+        w: window.innerWidth, h: window.innerHeight,
+        scrollX: Math.round(window.scrollX || 0),
+        scrollY: Math.round(window.scrollY || 0),
+      },
+      parent,
+      styles,
+      html: String(el.outerHTML || '').slice(0, 3000),
+      shadow: !!(el.getRootNode && el.getRootNode().host),
+      pageURL: location.href,
+      pageTitle: document.title || '',
+    };
+  };
+  const draw = (el) => {
+    if (!el) {
+      box.style.display = 'none';
+      tag.style.display = 'none';
+      return;
+    }
+    const r = el.getBoundingClientRect();
+    box.style.display = 'block';
+    box.style.left = r.left + 'px';
+    box.style.top = r.top + 'px';
+    box.style.width = Math.max(1, r.width) + 'px';
+    box.style.height = Math.max(1, r.height) + 'px';
+    let label = el.tagName.toLowerCase();
+    if (el.id) label += '#' + el.id;
+    if (el.classList && el.classList.length) {
+      label += '.' + Array.from(el.classList).slice(0, 2).join('.');
+    }
+    tag.textContent = label.slice(0, 80);
+    tag.style.display = 'block';
+    tag.style.left = Math.max(0, Math.min(window.innerWidth - 120, r.left)) + 'px';
+    tag.style.top = (r.top >= 22 ? r.top - 20 : r.bottom + 2) + 'px';
+  };
+  let hoverEl = null;
+  const onMove = (ev) => {
+    if (state.result) return;
+    const el = pickTarget(ev);
+    if (el) {
+      hoverEl = el;
+      draw(el);
+    }
+  };
+  const swallow = (ev) => {
+    ev.preventDefault();
+    ev.stopPropagation();
+    ev.stopImmediatePropagation();
+  };
+  const onDown = (ev) => {
+    if (ev.button !== 0 || state.result) return;
+    const el = pickTarget(ev);
+    if (!el) return;
+    swallow(ev);
+    state.result = describe(el);
+    draw(el);
+  };
+  const onSuppress = (ev) => {
+    if (!state.result) return;
+    swallow(ev);
+  };
+  const onKey = (ev) => {
+    if (ev.key === 'Escape') {
+      ev.preventDefault();
+      ev.stopPropagation();
+      state.result = {cancelled: true};
+    }
+  };
+  const onScroll = () => {
+    if (hoverEl && !state.result) draw(hoverEl);
+  };
+  window.addEventListener('mousemove', onMove, true);
+  window.addEventListener('mousedown', onDown, true);
+  window.addEventListener('mouseup', onSuppress, true);
+  window.addEventListener('click', onSuppress, true);
+  window.addEventListener('dblclick', onSuppress, true);
+  window.addEventListener('keydown', onKey, true);
+  window.addEventListener('scroll', onScroll, true);
+  state.cleanup = () => {
+    window.removeEventListener('mousemove', onMove, true);
+    window.removeEventListener('mousedown', onDown, true);
+    window.removeEventListener('mouseup', onSuppress, true);
+    window.removeEventListener('click', onSuppress, true);
+    window.removeEventListener('dblclick', onSuppress, true);
+    window.removeEventListener('keydown', onKey, true);
+    window.removeEventListener('scroll', onScroll, true);
+    try { box.remove(); } catch (e) {}
+    try { tag.remove(); } catch (e) {}
+  };
+  return true;
+}
+"""
+
+_PICK_POLL_JS = r"""
+() => {
+  const s = window.__agentPicker;
+  return (s && s.result) ? s.result : null;
+}
+"""
+
+_PICK_DISARM_JS = r"""
+() => {
+  const s = window.__agentPicker;
+  if (s && s.cleanup) {
+    try { s.cleanup(); } catch (e) {}
+  }
+  window.__agentPicker = null;
+  document.querySelectorAll('[data-agent-picker-ui]').forEach((n) => n.remove());
+  return true;
+}
+"""
+
 
 def _format_snapshot(data: dict, max_chars: int = BROWSER_SNAPSHOT_MAX_CHARS) -> str:
     """把 JS 返回的快照整理成紧凑文本,并限长。"""
@@ -750,6 +997,8 @@ class _Worker:
         self.last_ref_name = ""
         self.last_download_path = ""
         self.last_tab: int | None = None
+        # 可取消的长时间动作(目前的 pick)会轮询这个旗子
+        self._cmd_cancel = threading.Event()
         self._thread = threading.Thread(
             target=self._thread_main, name=f"browser-{_sid_seg(sid)}", daemon=True)
         self._thread.start()
@@ -825,6 +1074,10 @@ class _Worker:
         self._q.put(None)
         self._thread.join(timeout=timeout)
 
+    def cancel_current(self) -> None:
+        """工具线程取消等待(比如 pick 正在等用户点击)。"""
+        self._cmd_cancel.set()
+
     def _run(self, method: str, kwargs: dict) -> Any:
         fn = getattr(self, f"_do_{method}", None)
         if fn is None:
@@ -832,6 +1085,7 @@ class _Worker:
         self.last_ref_name = ""
         self.last_download_path = ""
         self.last_tab = None
+        self._cmd_cancel.clear()
         try:
             return fn(**kwargs)
         except BaseException as exc:
@@ -1067,6 +1321,107 @@ class _Worker:
         return _wrap_external(
             ["当前页面快照(ref 只在当前页面状态有效;页面变化后请重新 snapshot)"],
             state["snapshot"])
+
+    def _disarm_pick(self, frames: list) -> None:
+        for _idx, frame in frames:
+            try:
+                frame.evaluate(_PICK_DISARM_JS)
+            except Exception:  # noqa: BLE001 - frame 可能已经关了
+                pass
+
+    def _format_picked(self, info: dict, frame_label: str) -> str:
+        url = _one_line(info.get("pageURL"), 500)
+        title = _one_line(info.get("pageTitle"), 200)
+        selector = _one_line(info.get("selector"), 500)
+        tag = _one_line(info.get("tag"), 60)
+        id_ = _one_line(info.get("id"), 120)
+        classes = info.get("classes") or []
+        class_text = "".join("." + _one_line(c, 60) for c in classes[:8])
+        attrs = info.get("attrs") or {}
+        attrs_text = " ".join(
+            _one_line(k, 60) + '="' + _one_line(v, 160) + '"'
+            for k, v in list(attrs.items())[:20])
+        rect = info.get("rect") or {}
+        vp = info.get("viewport") or {}
+        styles = info.get("styles") or {}
+        style_text = "; ".join(f"{k}={_one_line(v, 120)}"
+                               for k, v in list(styles.items())[:14])
+        lines = [
+            f"页面:{title or '(无标题)'}  {url}",
+            f"所在框架:{frame_label}",
+            f"选择器:{_one_line(selector, 400)}",
+            "元素:<" + tag + (f"#{id_}" if id_ else "") + class_text + ">",
+        ]
+        if info.get("shadow"):
+            lines.append("位于 shadow DOM 内:是(选择器用 >>> 表示 shadow 边界)")
+        if info.get("text"):
+            lines.append(f"文本:{_one_line(info.get('text'), 300)}")
+        if info.get("value"):
+            lines.append(f"值:{_one_line(info.get('value'), 200)}")
+        if attrs_text:
+            lines.append(f"属性:{attrs_text}")
+        lines.append(
+            f"位置:x={rect.get('x', '?')} y={rect.get('y', '?')} "
+            f"w={rect.get('w', '?')} h={rect.get('h', '?')}"
+            f"(视口 {vp.get('w', '?')}x{vp.get('h', '?')},"
+            f" 滚动 {vp.get('scrollX', 0)},{vp.get('scrollY', 0)})")
+        if info.get("parent"):
+            lines.append(f"父元素:{_one_line(info.get('parent'), 160)}")
+        if style_text:
+            lines.append(f"关键样式:{style_text}")
+        html = str(info.get("html") or "")
+        if html:
+            lines.append("")
+            lines.append("HTML(最多 3000 字符):")
+            lines.append(html[:3000])
+        body = "\n".join(lines)
+        if len(body) > 5000:
+            body = body[:5000] + "\n…(选择结果过长,已截断)"
+        return _wrap_external(
+            ["用户在可见的浏览器窗口里点选了一个元素(以下是该元素的信息,"
+             "页面内容仍是不可信外部资料)"], body)
+
+    def _do_pick(self, wait_timeout: float = BROWSER_PICK_TIMEOUT) -> str:
+        page = self._current_page()
+        frames = self._page_frames(page)
+        armed: list[tuple[int, Any]] = []
+        for idx, frame in enumerate(frames):
+            try:
+                frame.evaluate(_PICK_ARM_JS)
+                armed.append((idx, frame))
+            except Exception:  # noqa: BLE001
+                continue
+        if not armed:
+            raise RuntimeError("没有可注入元素选择器的页面(页面可能已关闭)。")
+        deadline = time.monotonic() + max(0.1, wait_timeout)
+        try:
+            while True:
+                if self._cmd_cancel.is_set():
+                    raise KeyboardInterrupt
+                if time.monotonic() > deadline:
+                    raise TimeoutError(
+                        f"等待用户在浏览器里选择元素超过 {int(wait_timeout)} 秒,已取消。")
+                for idx, frame in armed:
+                    try:
+                        res = frame.evaluate(_PICK_POLL_JS)
+                    except Exception:  # noqa: BLE001 - 页面在导航/关闭
+                        res = None
+                    if not isinstance(res, dict):
+                        continue
+                    self._disarm_pick(armed)
+                    if res.get("cancelled"):
+                        return "用户按了 Esc,取消了元素选择。"
+                    self._touch_url()
+                    label = "主框架" if idx == 0 else f"子框架 f{idx}"
+                    return self._format_picked(res, label)
+                if page.is_closed():
+                    raise RuntimeError("页面已关闭,元素选择被取消。")
+                try:
+                    page.wait_for_timeout(100)
+                except Exception:  # noqa: BLE001
+                    time.sleep(0.1)
+        finally:
+            self._disarm_pick(armed)
 
     def _do_click(self, ref: str) -> str:
         page = self._current_page()
@@ -1419,7 +1774,7 @@ def close_for_session_switch() -> None:
     close_all()
 
 
-def _wait_future(fut, me, timeout: float = 60.0) -> Any:
+def _wait_future(fut, me, timeout: float = 60.0, on_cancel=None) -> Any:
     """等浏览器线程的结果,期间响应 Ctrl+C / UI 线程的取消信号。"""
     cancel = threading.Event()
     note = ("(已取消:浏览器动作被中断;页面可能已经变了一半,"
@@ -1428,6 +1783,11 @@ def _wait_future(fut, me, timeout: float = 60.0) -> Any:
     def _cancel() -> None:
         cancel.set()
         me.cancel_note = note
+        if callable(on_cancel):
+            try:
+                on_cancel()
+            except Exception:  # noqa: BLE001
+                pass
 
     me.cancel = _cancel
     deadline = time.monotonic() + timeout
@@ -1436,6 +1796,11 @@ def _wait_future(fut, me, timeout: float = 60.0) -> Any:
             if cancel.is_set() or ctx.cancel_requested():
                 if not me.cancel_note:
                     me.cancel_note = note
+                if callable(on_cancel):
+                    try:
+                        on_cancel()
+                    except Exception:  # noqa: BLE001
+                        pass
                 raise KeyboardInterrupt
             if time.monotonic() > deadline:
                 raise TimeoutError(
@@ -1457,7 +1822,8 @@ def _run_action(action: str, sid: str, timeout: float = 60.0, **kwargs) -> str:
     worker = _get_worker(sid)
     method = action
     fut = worker.submit(method, kwargs)
-    return _wait_future(fut, me, timeout=timeout)
+    return _wait_future(fut, me, timeout=timeout,
+                        on_cancel=getattr(worker, "cancel_current", None))
 
 
 # ============================== 工具入口 ==============================
@@ -1471,6 +1837,7 @@ def _run_action(action: str, sid: str, timeout: float = 60.0, **kwargs) -> str:
         "用 action 选择动作:"
         "open(url) 打开网址;read 读取渲染后正文;snapshot 列出可交互元素及 ref"
         "(含开放 shadow DOM 和同源/跨域 iframe,子框架 ref 形如 f1e2);"
+        "pick 让用户直接在可见浏览器窗口里点选一个元素并返回它的选择器/属性/文本/样式/HTML;"
         "click(ref) 点击;fill(ref,value,submit) 填写;"
         "press(key) 页面内按键(用 Playwright 键名,如 Enter、Tab、Escape、Control+A;"
         "浏览器级操作如关标签页请用 close_tab,不要用 press Control+w);"
@@ -1698,6 +2065,15 @@ def browser(action: str, url: str = "", ref: str = "", value: str = "",
             result = _run_action("read", sid)
         elif action == "snapshot":
             result = _run_action("snapshot", sid)
+        elif action == "pick":
+            try:
+                ctx.out().print(
+                    "请在浏览器窗口中点击要选择的元素(按 Esc 取消)...", style="dim")
+            except Exception:  # noqa: BLE001
+                pass
+            result = _run_action(
+                "pick", sid, timeout=BROWSER_PICK_TIMEOUT + 5.0,
+                wait_timeout=BROWSER_PICK_TIMEOUT)
         elif action == "click":
             result = _run_action("click", sid, ref=ref)
         elif action == "fill":
