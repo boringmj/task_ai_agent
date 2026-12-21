@@ -49,6 +49,10 @@ BROWSER_SNAPSHOT_MAX_CHARS = int(os.environ.get("BROWSER_SNAPSHOT_MAX_CHARS", "8
 BROWSER_SNAPSHOT_MAX_REFS = int(os.environ.get("BROWSER_SNAPSHOT_MAX_REFS", "200"))
 BROWSER_ALLOW_PRIVATE = os.environ.get("BROWSER_ALLOW_PRIVATE", "0").strip().lower() in (
     "1", "true", "on", "yes", "是")
+# Playwright 默认 chromium_sandbox=False,会塞一个 --no-sandbox 让 Chrome 弹
+# 「不受支持的命令行标记」警告条。保持沙箱开启,用 True 关掉那个开关。
+BROWSER_NO_SANDBOX = os.environ.get("BROWSER_NO_SANDBOX", "0").strip().lower() in (
+    "1", "true", "on", "yes", "是")
 # 单次下载的字节上限。下载默认进会话临时区,显式 dest 才写工作区。
 BROWSER_DOWNLOAD_MAX_BYTES = int(os.environ.get(
     "BROWSER_DOWNLOAD_MAX_BYTES", str(100 * 1024 * 1024)))
@@ -677,6 +681,7 @@ def _launch_context(pw, profile_dir: Path):
                 user_data_dir=str(profile_dir),
                 headless=BROWSER_HEADLESS,
                 accept_downloads=True,       # 下载只由 browser(download) 动作显式触发
+                chromium_sandbox=not BROWSER_NO_SANDBOX,
                 args=["--no-first-run", "--no-default-browser-check"],
                 **kwargs,
             )

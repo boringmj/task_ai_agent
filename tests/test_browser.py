@@ -368,6 +368,7 @@ def test_launch_uses_system_chrome_with_independent_profile(fake_pw):
     assert call["channel"] == "chrome"
     assert call["headless"] is False
     assert call["accept_downloads"] is True
+    assert call["chromium_sandbox"] is True, "不传 True 时 Playwright 会加 --no-sandbox"
     sid = session.current_session_id()
     assert sid in call["user_data_dir"]
     assert call["user_data_dir"].endswith("profile")
