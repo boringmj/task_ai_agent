@@ -70,26 +70,58 @@ def cmd_ops(c: Context) -> str:
         entries = [e for e in entries
                    if any(frag in it.get("p", "") for it in e.get("paths", []))]
 
-    if not entries:
+    # 浏览器动作单独一本账(browser.jsonl):它不是文件路径 schema,不塞进上面的
+    # ops 条目里。只显示最近一段,免得把文件账淹没;完整记录看日志文件本身。
+    try:
+        from ..tools import browser as browser_tool
+        browser_entries = browser_tool.read_browser_entries(sid)
+    except Exception:  # noqa: BLE001 - 读不到浏览器账不该影响 /ops
+        browser_entries = []
+
+    if not entries and not browser_entries:
         scope = f"(含「{frag}」的)" if frag else ""
         when = "自上次重置以来" if cut else "本会话"
         tip = "重置前的旧账用 /ops all 查。" if cut else ""
         return f"{when}还没有 AI 动文件的记录{scope}。\n{tip}日志位置:{ops.ops_file(sid)}"
 
-    shown = entries if limit == 0 else entries[-limit:]
-    when = "自上次重置以来共" if cut and not show_all else "共"
-    head_line = f"{when} {total} 条,显示最近 {len(shown)} 条(时间正序)。"
-    if cut and not show_all:
-        head_line += "更早的用 /ops all。"
-    lines = [head_line + f"日志位置:{ops.ops_file(sid)}", ""]
-    for e in shown:
-        if e.get("event") == "reset":
-            lines.append("———— 会话重置 ————")
-            continue
-        head = f"{e.get('ts', '?')}  {e.get('who', '?'):<5}  {e.get('tool', '?')}"
-        if not e.get("ok", True):
-            head += f"  失败:{e.get('err', '')}"
-        lines.append(head)
-        for it in e.get("paths", []):
-            lines.append(f"    {_fmt_path(it)}")
+    if entries:
+        shown = entries if limit == 0 else entries[-limit:]
+        when = "自上次重置以来共" if cut and not show_all else "共"
+        head_line = f"{when} {total} 条,显示最近 {len(shown)} 条(时间正序)。"
+        if cut and not show_all:
+            head_line += "更早的用 /ops all。"
+        lines = [head_line + f"日志位置:{ops.ops_file(sid)}", ""]
+        for e in shown:
+            if e.get("event") == "reset":
+                lines.append("———— 会话重置 ————")
+                continue
+            head = f"{e.get('ts', '?')}  {e.get('who', '?'):<5}  {e.get('tool', '?')}"
+            if not e.get("ok", True):
+                head += f"  失败:{e.get('err', '')}"
+            lines.append(head)
+            for it in e.get("paths", []):
+                lines.append(f"    {_fmt_path(it)}")
+    else:
+        scope = f"(含「{frag}」的)" if frag else ""
+        when = "自上次重置以来" if cut else "本会话"
+        lines = [f"{when}还没有 AI 动文件的记录{scope}。",
+                 f"日志位置:{ops.ops_file(sid)}"]
+
+    if browser_entries:
+        recent = browser_entries[-20:]
+        lines.append("")
+        lines.append(f"浏览器动作(共 {len(browser_entries)} 条,显示最近 {len(recent)} 条):")
+        for b in recent:
+            head = f"  {b.get('ts', '?')}  {b.get('action', '?')}"
+            if b.get("url"):
+                head += f"  {b.get('url')}"
+            if b.get("ref"):
+                head += f"  ref={b.get('ref')}"
+            if b.get("name"):
+                head += f" ({b.get('name')})"
+            if b.get("tab") is not None:
+                head += f"  tab={b.get('tab')}"
+            if not b.get("ok", True):
+                head += f"  失败:{b.get('err', '')}"
+            lines.append(head)
     return "\n".join(lines)

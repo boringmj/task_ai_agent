@@ -225,6 +225,12 @@ def cmd_switch(ctx: Context) -> str:
     # 也不该继续让它们占着端口/文件。等切回去再让 agent 重新起。
     from ..hostguard import jobs
     stopped_bg = jobs.clear_session(cur)
+    # 浏览器窗口跟着会话走:关掉旧会话的窗口(profile 留在旧会话目录),新会话惰性重开
+    try:
+        from ..tools import browser as browser_tool
+        browser_tool.close_for_session_switch()
+    except Exception:  # noqa: BLE001 - 关窗失败不该挡住会话切换
+        pass
     vm_switch_session()          # 每会话一块盘,换会话就得换 VM(收掉旧的、清转发)
     # 请终端把刚切到的这段历史重放出来。指令的返回值只是一行文本,打不了对话,
     # 所以照旧只声明事实、由 cli 那层去重放(和 session_reset 一个套路)。

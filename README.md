@@ -42,6 +42,7 @@
 | **成本可见** | `/tokens` 看上下文 / 本轮 / 本会话三段用量与缓存命中,主会话的账落盘、重启仍接得上;子 agent 的账单独记,`/subtasks` 末尾给本会话合计 |
 | **能改文件** | 行区间读取、行级编辑、写作前有体积护栏、删除进回收站可还原 |
 | **能看屏幕** | 截图、点击、键入、拖拽(直接作用于真实桌面,默认最克制的一类) |
+| **浏览器** | `browser`:用系统已安装的 Chrome/Edge + 独立 profile,操作真实网页(SPA/登录后/填表);文本快照 + ref,不把整页 HTML 塞进上下文;`file://` 与内网默认拦 |
 | **宿主机命令** | `host_shell`(默认关闭):授权目录 + 静态规则 + AI 审查 + 审计;自动模式拒绝时不阻塞;后台常驻命令有生命周期与完成通知 |
 | **联网** | 默认走 DeepSeek 官方 Search / Fetch(网页转结构化 Markdown,官方不可用时回退本地抓取);第三方搜索/抓取作为可配置替代;另有下载、git |
 
@@ -56,6 +57,7 @@
 | Docker | 容器工具(`run_python` / `run_command`)需要 Docker Desktop 在跑。**没装也能用**,只是这两个工具会直接报错,其余功能不受影响 |
 | DeepSeek key | 必填。缺了启动即报错 |
 | QEMU + 镜像 | 可选,只有 `vm_*` 那组工具需要 —— 见[虚拟机(可选)](#虚拟机可选) |
+| 浏览器 | `browser` 工具直接用系统已安装的 Chrome(找不到则 Edge),**不需要** `playwright install` 下载内核;都没装时只有这一个工具会报错 |
 
 **安装**
 
@@ -113,7 +115,7 @@ agent/                  agent 本体(包)
   tasks.py              子 agent:派活、挂起、验收、用量累加
   skills.py             技能发现与三级加载
   prompts.py            提示词装载(变量替换不做 str.format)
-  tools/                53 个工具,一个领域一个文件
+  tools/                54 个工具,一个领域一个文件
   hostguard/            宿主机命令的护栏:授权信封、静态规则、AI 审查、审计、后台任务生命周期
   commands/             终端指令(/tokens、/subtasks …)
 prompts/                所有写给模型的文本,一个用途一个 .md
@@ -174,7 +176,7 @@ token 预算做确定性收缩(摘掉旧工具输出、截断超长消息,不调
 改的。所以写范围要划开、几个并排的活不许重叠,重叠直接拒。删除**单独**一个开关(删掉的
 东西改不回来,不该跟「写」共用权限)。范围之外它改不了:容器挂载与路径检查一起兜住。
 
-## 工具(53 个)
+## 工具(54 个)
 
 `主+子` = 两种角色都能调;`仅主` = 只有主 agent 有(危险的、管终端的、管子 agent 的)。
 
@@ -187,6 +189,7 @@ token 预算做确定性收缩(摘掉旧工具输出、截断超长消息,不调
 | **子 agent** (5) | `dispatch_task` `task_status` `finish_task` `resume_task`(仅主)、`suspend`(仅子) |
 | **回收站** (4) | `delete_file` `delete_dir` `restore_file` `purge_trash`(仅主) |
 | **联网** (4) | `fetch_url`(阅读模式)`fetch_text`(原样)`web_search` `download` |
+| **浏览器** (1) | `browser`(仅主)—— 用系统已装的 Chrome/Edge 操作真实网页;独立 profile;`open` `read` `snapshot` `click` `fill` `press` `scroll` `back` `tabs` `switch` `upload` `screenshot` `close` |
 | **记忆** (2) | `remember` `read_memory`(仅主) |
 | **桌面** (8) | `click` `type_text` `press_keys` `drag` `scroll` `move_mouse` `clear_marker` `read_clipboard`(全部仅主) |
 | **图片与屏幕** (2) | `img`、`screen`(仅主) |
@@ -267,6 +270,12 @@ token 预算做确定性收缩(摘掉旧工具输出、截断超长消息,不调
 | `FETCH_PROVIDER` | `deepseek` | 抓取实现。`deepseek` = 官方 Fetch(¥5/1000 成功请求),失败自动回退本地;`local` = 只用本地 httpx + trafilatura |
 | `SEARCH_TIMEOUT` / `DEEPSEEK_FETCH_TIMEOUT` | `20` / `30` | 官方 Search / Fetch 的超时(秒) |
 | `FETCH_READER_CHARS` | `40000` | `fetch_url`(阅读模式)返回正文的字符上限,超出截断并注明 |
+| `BROWSER_HEADLESS` | `0` | `browser` 是否无头运行。默认有头可见:用户能接手登录/扫码/验证码 |
+| `BROWSER_CHANNEL` / `BROWSER_EXECUTABLE` | `chrome` / 空 | 用系统哪个浏览器:优先 `chrome`,找不到自动试 `msedge`;也可直接指定 exe。**不下载 Chromium 内核** |
+| `BROWSER_TIMEOUT` | `15` | 浏览器导航/动作超时(秒) |
+| `BROWSER_ALLOW_PRIVATE` | `0` | 是否默认允许 localhost/内网地址;也可在单次 `open` 里传 `allow_private=true` |
+| `BROWSER_READ_MAX_CHARS` / `BROWSER_SNAPSHOT_MAX_CHARS` | `40000` / `8000` | `read` 正文上限 / `snapshot` 文本上限 |
+| `BROWSER_SNAPSHOT_MAX_REFS` | `200` | `snapshot` 最多列出的可交互元素数 |
 | `MAX_FETCH_CHARS` | `200000` | `fetch_text`(原样抓取)的文本上限;比旧版的 3MB 小得多,避免一次撑爆上下文 |
 | `DOCKER_IMAGE` | `python:3.11-slim` | 容器镜像 |
 | `DOCKER_CMD_TIMEOUT` | `180` | 容器里一条命令的默认时限(秒);也能在调用里传 `timeout` 临时放宽 |
@@ -331,6 +340,16 @@ rebase 到 `alpine-vmserver-legacy.qcow2`。
 改了密码虚拟机就起不来,而且报错看不出原因。
 
 ## 安全边界与已知风险
+
+**浏览器(`browser`)**:只启动系统已安装的 Chrome/Edge,不下载内核;`user_data_dir` 指向
+`.agent-state/<工作区>/browser/<会话>/profile`,是**独立 profile** —— 不继承用户自己 Chrome 的
+cookie、书签、密码、扩展,但**本身等价于这一场会话的登录凭据**:别同步/备份它,也不进 `/snap`。
+导航只放行 http/https(`file://`、`chrome://`、`javascript:` 等直接拒绝),主框架默认只允许公网
+地址(localhost/内网要显式 `allow_private=true`),跳转后的最终 URL 也会复核。**诚实边界**:
+页面里的 JS/子资源仍可能去访问内网地址,主框架检查挡不住这个,要彻底隔离得上过滤代理或 VM。
+网页标题/正文/快照都按不可信外部资料套边界;点击/填写/按键/上传要 `confirm=true`(先问用户),
+上传只允许工作区里非敏感文件(`.env`、`.git/`、`.agent/`、`.trash/`、`.tmp/` 拒绝)。
+浏览器动作单独记在 `sessions/<会话>/browser.jsonl`(`fill` 不记输入内容),`/ops` 会附带显示。
 
 git 的**钩子**与**过滤器**本质上是「配置文件里写了一条要执行的命令」,而那些命令由
 **宿主上**的 git 进程执行 —— 以你的身份、在沙箱之外。于是存在这样一条链:

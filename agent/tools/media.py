@@ -163,7 +163,7 @@ def inject_pending_images(messages: list[dict]) -> None:
         {
             "role": "user",
             "content": (
-                [{"type": "text", "text": "(以下为 img 工具加载的图片,请据此处理当前任务。)"}]
+                [{"type": "text", "text": "(以下为工具加载的图片,请据此处理当前任务。)"}]
                 + [{"type": "image_url", "image_url": {"url": u}} for u in pending]
             ),
         }

@@ -505,6 +505,13 @@ def _on_exit() -> None:
     except Exception:  # noqa: BLE001 - 收尾失败不该阻止退出
         pass
 
+    # 关掉浏览器窗口(先于其余收尾:保证 profile 的 cookie 落盘)
+    try:
+        from .tools import browser as browser_tool
+        browser_tool.close_all()
+    except Exception:  # noqa: BLE001 - 收尾失败不该阻止退出
+        pass
+
     # 退出前补拍最后一张快照 —— 后台子 agent 可能在用户最后一次敲键盘**之后**还改过
     # 文件,那些改动不会再有轮末快照了,这儿补上(force 绕过"本轮动过文件"的门控,
     # 因为最后那一轮可能什么都没动)。尽力而为,失败不该阻止退出。

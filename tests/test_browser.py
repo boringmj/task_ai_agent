@@ -1,0 +1,523 @@
+"""浏览器工具(browser)的单元测试 —— 不启动真 Chrome,用假 Playwright 走完整流程。
+
+真实 Chrome 的 CDP 行为另做人工冒烟;这里锁死的是项目自己的边界:只用系统浏览器
+不下载内核、独立 profile、file:// 与内网默认拦、点击/填写要 confirm、粘贴内容
+套外部资料边界、fill 值不进审计、截图进 pending_images、/ops 能看到浏览器账。
+"""
+from __future__ import annotations
+
+import base64
+import io
+import json
+import re
+
+import pytest
+
+from agent import ctx, ops, session
+from agent.commands import Context, dispatch as dispatch_command
+from agent.tools import browser as browser_mod
+from agent.tools import registry
+
+
+# ============================== 假 Playwright ==============================
+
+def _tiny_png() -> bytes:
+    from PIL import Image
+    buf = io.BytesIO()
+    Image.new("RGB", (2, 1), (255, 0, 0)).save(buf, format="PNG")
+    return buf.getvalue()
+
+
+class FakeKeyboard:
+    def __init__(self, page):
+        self.page = page
+        self.pressed: list[str] = []
+
+    def press(self, key: str):
+        self.pressed.append(key)
+        hook = self.page.on_key
+        if hook:
+            hook(self.page, key)
+
+
+class FakeLocator:
+    def __init__(self, page, ref: str):
+        self.page = page
+        self.ref = ref
+        self.index = int(ref[1:]) - 1
+
+    def _item(self):
+        if 0 <= self.index < len(self.page.items):
+            return self.page.items[self.index]
+        raise RuntimeError("元素不存在")
+
+    def count(self) -> int:
+        return 1 if 0 <= self.index < len(self.page.items) else 0
+
+    def scroll_into_view_if_needed(self):
+        pass
+
+    def click(self):
+        item = self._item()
+        item["clicked"] = item.get("clicked", 0) + 1
+        hook = item.get("on_click")
+        if hook:
+            hook(self.page, item)
+
+    def fill(self, value: str):
+        item = self._item()
+        item["value"] = value
+        hook = item.get("on_fill")
+        if hook:
+            hook(self.page, item)
+
+    def press(self, key: str):
+        item = self._item()
+        hook = item.get("on_press")
+        if hook:
+            hook(self.page, item, key)
+        else:
+            self.page.keyboard.press(key)
+
+    def select_option(self, value: str):
+        item = self._item()
+        item["value"] = value
+
+    def set_input_files(self, path: str):
+        item = self._item()
+        item["uploaded"] = path
+
+    def evaluate(self, script: str, arg=None):
+        item = self._item()
+        if "tagName" in script:
+            return item.get("tag", "input")
+        if "aria-label" in script:
+            return item.get("name", "")
+        return None
+
+
+class FakePage:
+    def __init__(self, url: str = "about:blank", title: str = ""):
+        self.url = url
+        self._title = title
+        self.items: list[dict] = []
+        self.html = "<html><body><p>正文</p></body></html>"
+        self.closed = False
+        self.history: list[str] = []
+        self.keyboard = FakeKeyboard(self)
+        self.scroll_y = 0
+        self.text_lines: list[str] = []
+        self.on_key = None
+        self.goto_calls: list[str] = []
+        self.brought_to_front = 0
+
+    def title(self) -> str:
+        return self._title
+
+    def is_closed(self) -> bool:
+        return self.closed
+
+    def bring_to_front(self):
+        self.brought_to_front += 1
+
+    def close(self):
+        self.closed = True
+
+    def wait_for_load_state(self, state: str, timeout=None):
+        pass
+
+    def wait_for_timeout(self, ms: int):
+        pass
+
+    def goto(self, url: str, wait_until: str = None):
+        self.goto_calls.append(url)
+        if url != "about:blank":
+            if self.url and self.url != "about:blank":
+                self.history.append(self.url)
+            self.url = url
+            if not self._title:
+                self._title = "测试页"
+        return {"ok": True}
+
+    def go_back(self, wait_until: str = None):
+        if not self.history:
+            return None
+        self.url = self.history.pop()
+        return {"ok": True}
+
+    def content(self) -> str:
+        return self.html
+
+    def screenshot(self, full_page: bool = False, type: str = "png") -> bytes:
+        return _tiny_png()
+
+    def locator(self, selector: str):
+        m = re.search(r'data-agent-ref="(e\d+)"', selector)
+        if not m:
+            raise AssertionError(f"意外的 selector:{selector}")
+        return FakeLocator(self, m.group(1))
+
+    def evaluate(self, script: str, arg=None):
+        if script == browser_mod._SNAPSHOT_JS:
+            out = []
+            for i, item in enumerate(self.items):
+                out.append({
+                    "ref": f"e{i + 1}",
+                    "role": item.get("role", "button"),
+                    "name": item.get("name", ""),
+                    "value": item.get("value", ""),
+                    "href": item.get("href", ""),
+                    "offscreen": bool(item.get("offscreen", False)),
+                    "disabled": False,
+                })
+            return {
+                "title": self._title,
+                "url": self.url,
+                "viewport": {"w": 1280, "h": 720,
+                             "scrollY": self.scroll_y, "docH": 2400},
+                "items": out,
+                "text": list(self.text_lines),
+                "truncated": False,
+                "total": len(out),
+            }
+        if script == browser_mod._SETTLE_JS:
+            self.scroll_y = max(0, self.scroll_y + int(arg or 0))
+            return {"y": self.scroll_y, "docH": 2400}
+        raise AssertionError(f"意外的 evaluate 脚本:{script[:60]}")
+
+
+class FakeContext:
+    def __init__(self, pages=None):
+        self.pages = pages if pages is not None else [FakePage()]
+        self.closed = False
+        self.timeout = None
+        self.nav_timeout = None
+
+    def new_page(self):
+        page = FakePage()
+        self.pages.append(page)
+        return page
+
+    def set_default_timeout(self, ms):
+        self.timeout = ms
+
+    def set_default_navigation_timeout(self, ms):
+        self.nav_timeout = ms
+
+    def close(self):
+        self.closed = True
+        for p in self.pages:
+            p.close()
+
+
+class FakePW:
+    def __init__(self, contexts=None, fail_launch: bool = False):
+        self.default_contexts = contexts
+        self.launch_calls: list[dict] = []
+        self.fail_launch = fail_launch
+        self.stopped = False
+        outer = self
+
+        class Chromium:
+            def launch_persistent_context(self, **kwargs):
+                outer.launch_calls.append(kwargs)
+                if outer.fail_launch:
+                    raise RuntimeError("Executable doesn't exist")
+                return outer.default_contexts or FakeContext()
+
+        self.chromium = Chromium()
+
+    def stop(self):
+        self.stopped = True
+
+
+@pytest.fixture
+def fake_pw(monkeypatch):
+    pw = FakePW()
+    monkeypatch.setattr(browser_mod, "_start_playwright", lambda: pw)
+    yield pw
+    browser_mod.close_all()
+
+
+def _open(fake_pw, page: FakePage | None = None):
+    ctx_ = FakeContext([page or FakePage()])
+    fake_pw.default_contexts = ctx_
+    out = browser_mod.browser("open", url="http://127.0.0.1:8000/", allow_private=True)
+    return out, ctx_.pages[0]
+
+
+# ============================== 注册与安全边界 ==============================
+
+def test_browser_is_main_only_and_long_running():
+    assert registry.allowed("browser", "main")
+    assert not registry.allowed("browser", "sub")
+    assert registry.is_long_running("browser")
+    schema = next(t["function"] for t in registry.TOOLS
+                  if t["function"]["name"] == "browser")
+    assert schema["parameters"]["required"] == ["action"]
+    for action in ("open", "snapshot", "click", "fill", "upload", "screenshot"):
+        assert action in schema["parameters"]["properties"]["action"]["enum"]
+
+
+def test_file_and_private_urls_are_blocked():
+    with pytest.raises(PermissionError):
+        browser_mod._validate_url("file:///C:/Windows/win.ini", allow_private=True)
+    with pytest.raises(PermissionError):
+        browser_mod._validate_url("javascript:alert(1)", allow_private=True)
+    with pytest.raises(PermissionError):
+        browser_mod._validate_url("chrome://settings", allow_private=True)
+    with pytest.raises(PermissionError):
+        browser_mod._validate_url("http://127.0.0.1:8000/", allow_private=False)
+    with pytest.raises(PermissionError):
+        browser_mod._validate_url("http://localhost:8000/", allow_private=False)
+    # 显式允许后放行
+    browser_mod._validate_url("http://127.0.0.1:8000/", allow_private=True)
+
+
+def test_blocked_url_does_not_start_a_browser(monkeypatch):
+    started = []
+
+    def boom():
+        started.append(1)
+        raise AssertionError("不该启动浏览器")
+    monkeypatch.setattr(browser_mod, "_start_playwright", boom)
+    with ctx.use(ctx.AgentCtx(role="main")):
+        out = registry.dispatch("browser", json.dumps({
+            "action": "open", "url": "file:///C:/secret.txt"}))
+    assert out.startswith("错误:PermissionError")
+    assert started == []
+    # 被拒的调用也要留一条失败账
+    entries = browser_mod.read_browser_entries(session.current_session_id())
+    assert entries and entries[-1]["ok"] is False
+
+
+def test_launch_uses_system_chrome_with_independent_profile(fake_pw):
+    out, page = _open(fake_pw)
+    call = fake_pw.launch_calls[0]
+    assert call["channel"] == "chrome"
+    assert call["headless"] is False
+    assert call["accept_downloads"] is False
+    sid = session.current_session_id()
+    assert sid in call["user_data_dir"]
+    assert call["user_data_dir"].endswith("profile")
+    assert "browser" in call["user_data_dir"]
+    assert "测试页" in out or "127.0.0.1" in out
+
+
+def test_launch_error_points_at_system_browser_not_download(monkeypatch):
+    pw = FakePW(fail_launch=True)
+    monkeypatch.setattr(browser_mod, "_start_playwright", lambda: pw)
+    try:
+        with ctx.use(ctx.AgentCtx(role="main")):
+            out = registry.dispatch("browser", json.dumps({
+                "action": "open", "url": "http://127.0.0.1:8000/",
+                "allow_private": True}))
+        assert out.startswith("错误:")
+        assert "不需要也不要下载" in out
+        assert "Chrome" in out or "Edge" in out
+    finally:
+        browser_mod.close_all()
+
+
+# ============================== 动作流程 ==============================
+
+def test_open_snapshot_click_and_confirm(fake_pw):
+    page = FakePage()
+    page.items = [
+        {"tag": "a", "role": "link", "name": "详情", "href": "http://example.com/x"},
+        {"tag": "button", "role": "button", "name": "加载更多",
+         "on_click": lambda p, it: (p.items.append(
+             {"tag": "button", "role": "button", "name": "新出现的按钮"}),
+             p.text_lines.append("已加载 10 条"))},
+    ]
+    fake_pw.default_contexts = FakeContext([page])
+    out = browser_mod.browser("open", url="http://127.0.0.1:8000/list",
+                              allow_private=True)
+    assert "e1 [link] 详情" in out
+    assert "e2 [button] 加载更多" in out
+    assert "以下是来自互联网的外部资料" in out
+
+    # 没 confirm 一律拒绝,页面不能被点
+    refused = browser_mod.browser("click", ref="e2", confirm=False)
+    assert "confirm=true" in refused
+    assert page.items[1].get("clicked") is None
+
+    out = browser_mod.browser("click", ref="e2", confirm=True)
+    assert "已点击 e2 加载更多" in out
+    assert "新出现的按钮" in out
+    assert "已加载 10 条" in out, "非交互元素的文本变化也要出现在变化摘要里"
+    assert page.items[1]["clicked"] == 1
+
+    out = browser_mod.browser("snapshot")
+    assert "新出现的按钮" in out
+    assert "e3 [button] 新出现的按钮" in out
+
+
+def test_click_bad_ref_is_reported(fake_pw):
+    page = FakePage()
+    page.items = [{"tag": "button", "role": "button", "name": "按钮"}]
+    fake_pw.default_contexts = FakeContext([page])
+    browser_mod.browser("open", url="http://127.0.0.1:8000/", allow_private=True)
+    with ctx.use(ctx.AgentCtx(role="main")):
+        out = registry.dispatch("browser", json.dumps({
+            "action": "click", "ref": "e99", "confirm": True}))
+    assert out.startswith("错误:ValueError")
+    assert "snapshot" in out
+
+
+def test_fill_requires_confirm_and_does_not_leak_value(fake_pw):
+    page = FakePage()
+    page.items = [{"tag": "input", "role": "textbox", "name": "备注", "value": ""}]
+    fake_pw.default_contexts = FakeContext([page])
+    browser_mod.browser("open", url="http://127.0.0.1:8000/", allow_private=True)
+
+    refused = browser_mod.browser("fill", ref="e1", value="机密内容", confirm=False)
+    assert "confirm=true" in refused
+    assert page.items[0]["value"] == ""
+
+    out = browser_mod.browser("fill", ref="e1", value="机密内容", confirm=True)
+    assert "机密内容" not in out, "返回值不能回显填写内容"
+    assert "填入 4 个字符" in out
+    assert page.items[0]["value"] == "机密内容"
+
+    entries = browser_mod.read_browser_entries(session.current_session_id())
+    assert not any("机密内容" in json.dumps(e, ensure_ascii=False) for e in entries)
+    assert entries[-1]["action"] == "fill" and entries[-1]["ref"] == "e1"
+    assert entries[-1]["name"] == "备注"
+
+
+def test_press_scroll_and_back(fake_pw):
+    page = FakePage(url="http://127.0.0.1:8000/")
+    page.items = [{"tag": "button", "role": "button", "name": "第一页"}]
+    fake_pw.default_contexts = FakeContext([page])
+    browser_mod.browser("open", url="http://127.0.0.1:8000/", allow_private=True)
+    page.history = ["http://127.0.0.1:8000/prev"]
+
+    out = browser_mod.browser("scroll", direction="down", amount=500)
+    assert "500" in out and page.scroll_y == 500
+
+    out = browser_mod.browser("press", key="Escape", confirm=True)
+    assert "Escape" in out
+    assert "Escape" in page.keyboard.pressed
+
+    out = browser_mod.browser("back")
+    assert "已后退到" in out or "后退" in out
+    assert page.url == "http://127.0.0.1:8000/prev"
+
+
+def test_read_returns_rendered_text_inside_external_boundary(fake_pw, monkeypatch):
+    page = FakePage(url="http://127.0.0.1:8000/article", title="一篇文章")
+    page.html = "<html><body>渲染后的内容</body></html>"
+    fake_pw.default_contexts = FakeContext([page])
+
+    from agent.tools import net
+    monkeypatch.setattr(net, "_reader_extract",
+                        lambda raw, url, charset=None: (
+                            {"title": "一篇文章"}, "这是渲染后的正文。", ""))
+    browser_mod.browser("open", url="http://127.0.0.1:8000/article",
+                        allow_private=True)
+    out = browser_mod.browser("read")
+    assert "这是渲染后的正文。" in out
+    assert "以下是来自互联网的外部资料" in out
+    assert "--- 外部资料结束 ---" in out
+
+
+def test_screenshot_adds_pending_image(fake_pw):
+    page = FakePage(url="http://127.0.0.1:8000/", title="带图的页")
+    fake_pw.default_contexts = FakeContext([page])
+    browser_mod.browser("open", url="http://127.0.0.1:8000/", allow_private=True)
+    me = ctx.AgentCtx(role="main")
+    with ctx.use(me):
+        out = browser_mod.browser("screenshot")
+    assert "已截取当前页面" in out
+    assert len(me.pending_images) == 1
+    assert me.pending_images[0].startswith("data:image/png;base64,")
+    assert base64.b64decode(me.pending_images[0].split(",", 1)[1])[:8] == b"\x89PNG\r\n\x1a\n"
+
+
+def test_tabs_lists_and_switch_activates_page(fake_pw):
+    p1, p2 = FakePage(title="第一页"), FakePage(title="第二页")
+    p1.url, p2.url = "http://a.example/", "http://b.example/"
+    p2.items = [{"tag": "button", "role": "button", "name": "第二页按钮"}]
+    fake_pw.default_contexts = FakeContext([p1, p2])
+    browser_mod.browser("open", url="http://127.0.0.1:8000/", allow_private=True)
+
+    tabs = browser_mod.browser("tabs")
+    assert "第一页" in tabs and "第二页" in tabs
+    assert "[1]" in tabs
+
+    out = browser_mod.browser("switch", tab=1)
+    assert "第二页按钮" in out
+    assert p2.brought_to_front == 1
+
+    with ctx.use(ctx.AgentCtx(role="main")):
+        bad = registry.dispatch("browser", json.dumps({"action": "switch", "tab": 9}))
+    assert bad.startswith("错误:ValueError")
+
+
+def test_upload_only_allows_workspace_non_sensitive_files(fake_pw):
+    from agent.core import ROOT
+    (ROOT / "reports").mkdir(exist_ok=True)
+    (ROOT / "reports" / "ok.txt").write_text("hi", encoding="utf-8")
+    (ROOT / ".env").write_text("SECRET=1", encoding="utf-8")
+    (ROOT / ".git").mkdir(exist_ok=True)
+    (ROOT / ".git" / "config").write_text("x", encoding="utf-8")
+
+    page = FakePage()
+    page.items = [{"tag": "input", "role": "file", "name": "选择文件"}]
+    fake_pw.default_contexts = FakeContext([page])
+    browser_mod.browser("open", url="http://127.0.0.1:8000/", allow_private=True)
+
+    for path in (".env", ".git/config", "../outside.txt"):
+        with ctx.use(ctx.AgentCtx(role="main")):
+            out = registry.dispatch("browser", json.dumps({
+                "action": "upload", "ref": "e1", "path": path, "confirm": True}))
+        assert out.startswith("错误:"), path
+
+    out = browser_mod.browser("upload", ref="e1", path="reports/ok.txt", confirm=True)
+    assert "ok.txt" in out
+    assert page.items[0]["uploaded"].endswith("ok.txt")
+
+
+def test_close_action_closes_window_and_keeps_profile(fake_pw):
+    _, _page = _open(fake_pw)
+    sid = session.current_session_id()
+    profile = browser_mod._profile_dir(sid)
+    out = browser_mod.browser("close")
+    assert "已关闭" in out
+    assert profile.exists()
+    assert fake_pw.stopped is True
+
+
+def test_ops_command_shows_browser_actions(fake_pw):
+    page = FakePage()
+    page.items = [{"tag": "button", "role": "button", "name": "按钮"}]
+    fake_pw.default_contexts = FakeContext([page])
+    browser_mod.browser("open", url="http://127.0.0.1:9999/page", allow_private=True)
+    browser_mod.browser("click", ref="e1", confirm=True)
+
+    out = dispatch_command("/ops", Context(messages=[]))
+    assert "浏览器动作" in out
+    assert "open" in out and "http://127.0.0.1:9999/page" in out
+    assert "click" in out and "ref=e1" in out
+
+
+def test_cancel_event_interrupts_browser_wait_and_sets_note():
+    from concurrent.futures import Future
+    import threading
+    import time
+
+    fut: Future = Future()
+    me = ctx.AgentCtx(role="main")
+    me.cancel_event = threading.Event()
+
+    def fire():
+        time.sleep(0.1)
+        me.cancel_event.set()
+
+    threading.Thread(target=fire, daemon=True).start()
+    with ctx.use(me):
+        with pytest.raises(KeyboardInterrupt):
+            browser_mod._wait_future(fut, me, timeout=5)
+    assert "已取消" in me.cancel_note
+    assert me.cancel is None
