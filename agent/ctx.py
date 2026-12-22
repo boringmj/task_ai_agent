@@ -206,6 +206,10 @@ class AgentCtx:
     # 把用户趁模型/工具在跑时敲的话带进对话 —— 不注入的话这些字要等到整轮结束,
     # 而用户会以为程序卡住了。没有这个回调 = 非交互环境,忽略。
     input_poll: object = None
+    # 临时向上问一句用户文字的回调(由 cli/tui 注入,目前给 /pick 补元素说明用)。
+    # 参数是提示文本;返回用户输入(空串 = 不写说明);返回 None = 放弃发送。
+    # None(回调不存在)= 非交互环境,不询问,按无说明处理。
+    ask_text: object = None
     # 挂起时的交接内容(见 tasks.py)。工具把它填上,循环看到就停下来。
     suspend: dict = field(default_factory=dict)
     # 半路插给这个 agent 的话(用户接管子 agent 时敲的,见 tasks.tell)。

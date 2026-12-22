@@ -336,6 +336,25 @@ def test_attached_input_goes_to_the_subagent(monkeypatch):
     assert t.turn is None
 
 
+def test_command_interrupt_does_not_escape_tui(monkeypatch):
+    """/pick 等指令执行中按 Ctrl+C:只打断这条指令,不能带着 traceback 退出程序。"""
+    out = _quiet(monkeypatch)
+
+    def boom(text, messages):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(cli, "_handle_command", boom)
+    t = tui.TUI([], "s")
+    t._submit("/pick")
+    assert "指令已中断" in out.getvalue()
+    assert t.exit is False
+
+    t2 = tui.TUI([], "s")
+    t2.pending_commands.append("/pick")
+    t2._run_pending_commands()
+    assert t2.exit is False and t2.pending_commands == []
+
+
 def test_command_while_a_turn_runs_is_queued(monkeypatch):
     _quiet(monkeypatch)
     monkeypatch.setattr(tasks, "attached", lambda: None)
@@ -410,6 +429,64 @@ def test_ask_confirm_routes_y_to_the_request(monkeypatch):
     assert req.answer is True
     assert req.done.is_set()
     assert t.confirm is None
+
+
+def test_ask_text_empty_enter_submits(monkeypatch):
+    """/pick 的补充说明:空回车要能提交(表示不写说明),不能像主输入那样被吞掉。"""
+    from prompt_toolkit import PromptSession
+    from prompt_toolkit.input import create_pipe_input
+    from prompt_toolkit.output import DummyOutput
+
+    _quiet(monkeypatch)
+    with create_pipe_input() as inp:
+        t = tui.TUI([], "s")
+        t.session = PromptSession(
+            input=inp, output=DummyOutput(), multiline=True,
+            key_bindings=tui._enter_bindings(t))
+        box: dict = {}
+        th = threading.Thread(target=lambda: box.setdefault("v", t._ask_text("说明 > ")),
+                              daemon=True)
+        th.start()
+        time.sleep(0.25)
+        inp.send_text("\r")
+        th.join(2)
+    assert box.get("v") == ""
+    assert t._asking is False
+
+
+def test_ask_text_returns_typed_text(monkeypatch):
+    from prompt_toolkit import PromptSession
+    from prompt_toolkit.input import create_pipe_input
+    from prompt_toolkit.output import DummyOutput
+
+    _quiet(monkeypatch)
+    with create_pipe_input() as inp:
+        t = tui.TUI([], "s")
+        t.session = PromptSession(
+            input=inp, output=DummyOutput(), multiline=True,
+            key_bindings=tui._enter_bindings(t))
+        box: dict = {}
+        th = threading.Thread(target=lambda: box.setdefault("v", t._ask_text("说明 > ")),
+                              daemon=True)
+        th.start()
+        time.sleep(0.25)
+        inp.send_text("这个按钮改一下\r")
+        th.join(2)
+    assert box.get("v") == "这个按钮改一下"
+    assert t._asking is False
+
+
+def test_ask_text_interrupt_returns_none_without_leaking(monkeypatch):
+    _quiet(monkeypatch)
+    t = tui.TUI([], "s")
+
+    class _Session:
+        def prompt(self, *args, **kwargs):
+            raise KeyboardInterrupt
+
+    t.session = _Session()
+    assert t._ask_text("说明 > ") is None
+    assert t._asking is False, "异常后也要复位,否则下次空回车会被意外提交"
 
 
 def test_the_loop_answers_a_manual_confirm(monkeypatch):

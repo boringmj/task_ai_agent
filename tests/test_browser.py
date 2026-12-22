@@ -870,6 +870,46 @@ def _picked_info(**overrides):
     return info
 
 
+def test_pick_script_waits_until_the_click_is_swallowed():
+    """点选要等 click 也被吞掉后再让 Python disarm,否则 mouseup/click 会漏给页面。"""
+    arm = browser_mod._PICK_ARM_JS
+    assert "state.ready" in arm and "ev.type === 'click'" in arm
+    assert "ev.type === 'mouseup'" in arm and "setTimeout" in arm
+    assert "s.ready" in browser_mod._PICK_POLL_JS
+    # 页内取消条:窗口没焦点/页面吞键时也能用鼠标取消
+    assert "取消 (Esc)" in arm and "inPickerUI" in arm
+    assert "data-agent-picker-ui', 'bar'" in arm
+
+
+def test_pick_brings_page_to_front_before_selecting(fake_pw):
+    page = FakePage(url="http://127.0.0.1:8000/debug", title="调试页")
+    fake_pw.default_contexts = FakeContext([page])
+    browser_mod.browser("open", url="http://127.0.0.1:8000/debug", allow_private=True)
+    page.brought_to_front = 0
+    page.pick_result = _picked_info()
+    browser_mod.browser("pick")
+    assert page.brought_to_front == 1
+
+
+def test_pick_brief_omits_details_only_for_terminal():
+    from agent.commands import browser as pick_cmd
+    full = (
+        "以下是来自互联网的外部资料\n\n"
+        "页面:调试页  http://127.0.0.1:8000/debug\n"
+        "选择器:main > button#save\n"
+        "元素:<button#save.btn.primary>\n"
+        "文本:保存\n"
+        "属性:id=\"save\"\n"
+        "HTML(最多 3000 字符):\n<button>保存</button>"
+    )
+    brief = pick_cmd._pick_brief(full)
+    assert brief.splitlines() == [
+        "已选中:<button#save.btn.primary> 「保存」",
+        "选择器:main > button#save",
+    ]
+    assert "属性" not in brief and "HTML" not in brief
+
+
 def test_pick_returns_selected_element_details(fake_pw):
     page = FakePage(url="http://127.0.0.1:8000/debug", title="调试页")
     fake_pw.default_contexts = FakeContext([page])
@@ -949,6 +989,8 @@ def test_pick_command_selection_queues_system_message_for_ai(fake_pw):
         page.pick_result = _picked_info()
         out = dispatch_command("/pick", Context(messages=[]))
     assert "选择器:main > button#save" in out
+    assert "已选中:<button#save.btn.primary>" in out
+    assert "HTML(最多" not in out, "终端只给摘要,完整元素信息只交给 AI"
     assert len(me.pending_input) == 1
     msg = me.pending_input[0]
     assert msg.startswith(session.SYSTEM_TAG)
@@ -969,6 +1011,17 @@ def test_pick_command_escape_does_not_feed_ai(fake_pw):
     assert me.pending_input == []
 
 
+def test_pick_command_ctrl_c_is_handled_without_crashing(monkeypatch):
+    me = ctx.AgentCtx(role="main")
+    monkeypatch.setattr(browser_mod, "has_open_browser", lambda: True)
+    monkeypatch.setattr(browser_mod, "browser",
+                        lambda *a, **k: (_ for _ in ()).throw(KeyboardInterrupt()))
+    with ctx.use(me):
+        out = dispatch_command("/pick", Context(messages=[]))
+    assert "已取消元素选择" in out
+    assert me.pending_input == []
+
+
 def test_pick_command_timeout_and_args(fake_pw, monkeypatch):
     page = FakePage(url="http://127.0.0.1:8000/")
     fake_pw.default_contexts = FakeContext([page])
@@ -982,6 +1035,153 @@ def test_pick_command_timeout_and_args(fake_pw, monkeypatch):
     assert "元素选择超时" in out
     assert me.pending_input == []
     assert page.pick_disarmed is True
+
+
+def test_pick_command_asks_for_note_and_sends_both(fake_pw):
+    from rich.console import Console
+    shown = io.StringIO()
+    page = FakePage(url="http://127.0.0.1:8000/debug", title="调试页")
+    fake_pw.default_contexts = FakeContext([page])
+    me = ctx.AgentCtx(role="main", console=Console(file=shown, width=120))
+    asked: list[str] = []
+
+    def fake_ask(prompt):
+        asked.append(prompt)
+        return "这个按钮颜色改深一点,点了没反应\n"
+
+    me.ask_text = fake_ask
+    with ctx.use(me):
+        browser_mod.browser("open", url="http://127.0.0.1:8000/debug",
+                            allow_private=True)
+        page.pick_result = _picked_info()
+        out = dispatch_command("/pick", Context(messages=[]))
+    assert asked and "想对这个元素做什么" in asked[0]
+    user_view = shown.getvalue()
+    assert "已选中:<button#save.btn.primary>" in user_view
+    assert "「保存」" in user_view
+    assert "选择器:main > button#save" in user_view
+    assert "HTML(最多" not in user_view, "完整元素信息不该刷给用户看"
+    assert "属性:" not in user_view and "关键样式:" not in user_view
+    assert "交给 AI" in out
+    assert len(me.pending_input) == 1
+    msg = me.pending_input[0]
+    assert msg.startswith(session.SYSTEM_TAG)
+    assert "补充了说明(来自用户本人)" in msg
+    assert "这个按钮颜色改深一点,点了没反应" in msg
+    assert "选择器:main > button#save" in msg
+    assert "不可信外部资料" in msg
+    assert page.pick_disarmed is True
+
+
+def test_pick_command_empty_note_sends_element_only(fake_pw):
+    from rich.console import Console
+    page = FakePage(url="http://127.0.0.1:8000/debug", title="调试页")
+    fake_pw.default_contexts = FakeContext([page])
+    me = ctx.AgentCtx(role="main", console=Console(file=io.StringIO(), width=120))
+    me.ask_text = lambda prompt: "  \n"
+    with ctx.use(me):
+        browser_mod.browser("open", url="http://127.0.0.1:8000/debug",
+                            allow_private=True)
+        page.pick_result = _picked_info()
+        out = dispatch_command("/pick", Context(messages=[]))
+    assert "已把选中的元素交给 AI" in out
+    assert len(me.pending_input) == 1
+    msg = me.pending_input[0]
+    assert "补充了说明" not in msg
+    assert "选择器:main > button#save" in msg
+    assert "不可信外部资料" in msg
+
+
+def test_pick_command_note_cancel_does_not_feed_ai(fake_pw):
+    page = FakePage(url="http://127.0.0.1:8000/debug", title="调试页")
+    fake_pw.default_contexts = FakeContext([page])
+    me = ctx.AgentCtx(role="main")
+    me.ask_text = lambda prompt: None
+    with ctx.use(me):
+        browser_mod.browser("open", url="http://127.0.0.1:8000/debug",
+                            allow_private=True)
+        page.pick_result = _picked_info()
+        out = dispatch_command("/pick", Context(messages=[]))
+    assert "已取消发送元素信息" in out
+    assert me.pending_input == []
+    assert page.pick_disarmed is True
+
+
+def test_pick_command_note_interrupt_or_error_is_safe(fake_pw):
+    from rich.console import Console
+    shown = io.StringIO()
+    page = FakePage(url="http://127.0.0.1:8000/debug", title="调试页")
+    fake_pw.default_contexts = FakeContext([page])
+    me = ctx.AgentCtx(role="main", console=Console(file=shown, width=120))
+    with ctx.use(me):
+        browser_mod.browser("open", url="http://127.0.0.1:8000/debug",
+                            allow_private=True)
+        page.pick_result = _picked_info()
+
+        def interrupted(prompt):
+            raise KeyboardInterrupt
+
+        me.ask_text = interrupted
+        out = dispatch_command("/pick", Context(messages=[]))
+        assert "已取消发送元素信息" in out
+        assert me.pending_input == []
+
+        def broken(prompt):
+            raise RuntimeError("boom")
+
+        me.ask_text = broken
+        out = dispatch_command("/pick", Context(messages=[]))
+    assert "已把选中的元素交给 AI" in out
+    assert "读取补充说明失败" in shown.getvalue()
+    assert len(me.pending_input) == 1, "读说明失败按未填写处理,元素仍交给 AI"
+    assert "补充了说明" not in me.pending_input[0]
+
+
+def test_pick_command_note_is_capped(fake_pw):
+    from rich.console import Console
+    from agent.commands import browser as pick_cmd
+    page = FakePage(url="http://127.0.0.1:8000/debug", title="调试页")
+    fake_pw.default_contexts = FakeContext([page])
+    me = ctx.AgentCtx(role="main", console=Console(file=io.StringIO(), width=120))
+    me.ask_text = lambda prompt: "很" * (pick_cmd._PICK_NOTE_MAX + 50)
+    with ctx.use(me):
+        browser_mod.browser("open", url="http://127.0.0.1:8000/debug",
+                            allow_private=True)
+        page.pick_result = _picked_info()
+        dispatch_command("/pick", Context(messages=[]))
+    msg = me.pending_input[0]
+    assert "很" * pick_cmd._PICK_NOTE_MAX in msg
+    assert "很" * (pick_cmd._PICK_NOTE_MAX + 1) not in msg
+    assert "说明过长,已截断" in msg
+
+
+def test_cli_ask_text_single_line_cancel_and_eof(monkeypatch):
+    from rich.console import Console
+    from agent import cli
+    monkeypatch.setattr(cli, "console", Console(file=io.StringIO(), width=100))
+    monkeypatch.setattr(cli, "_take_line", lambda timeout: "改一下颜色\n")
+    assert cli._ask_text("说明 > ") == "改一下颜色"
+    monkeypatch.setattr(cli, "_take_line", lambda timeout: "\n")
+    assert cli._ask_text("说明 > ") == ""
+
+    def interrupted(timeout):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(cli, "_take_line", interrupted)
+    assert cli._ask_text("说明 > ") is None
+
+    while not cli._INPUT.empty():
+        cli._INPUT.get_nowait()
+    monkeypatch.setattr(cli, "_take_line", lambda timeout: None)
+    assert cli._ask_text("说明 > ") is None
+    assert cli._INPUT.get_nowait() is None, "EOF 要放回去,后面的输入循环才能正常退出"
+
+
+def test_pick_usage_documents_note_prompt():
+    from agent.commands import lookup
+    entry = lookup("/pick")
+    assert "补充说明" in entry[4] and "直接回车" in entry[4]
+    assert "补充说明" in (entry[2] or "") or "补一句" in (entry[2] or "")
 
 
 def test_pick_command_is_listed_with_hint():

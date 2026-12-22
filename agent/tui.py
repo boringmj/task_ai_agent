@@ -221,9 +221,11 @@ def _enter_bindings(tui=None):
         # **空回车不提交、也不让 prompt 返回**。返回一次,外层循环就会再进一次
         # `session.prompt()`,终端上就多印一行 `你 >`;一轮正在跑时连按几下回车,
         # 屏幕立刻变成一排 `你 > ... 正在处理…`。
-        # 确认框例外:空回车仍算拒绝(和旧的 y/n 一致)。
+        # 确认框和临时询问(如 /pick 的补充说明)例外:空回车仍算提交 ——
+        # 确认框里是拒绝,询问里是「不写说明直接发送」。
         if not event.current_buffer.text.strip():
-            if tui is not None and getattr(tui, "confirm", None) is not None:
+            if tui is not None and (getattr(tui, "confirm", None) is not None
+                                    or getattr(tui, "_asking", False)):
                 event.current_buffer.validate_and_handle()
             return
         # **真实输入一律照常提交**,包括模型响应期间输入的 —— 内容会留在
@@ -288,6 +290,7 @@ class TUI:
         self.turn: threading.Thread | None = None
         self.pending_commands: list[str] = []
         self.confirm: _Confirm | None = None
+        self._asking = False               # 正在临时询问一行文字(见 _ask_text)
         self.exit = False
 
     # ---------------------------------------------------------------- 主循环
@@ -305,6 +308,7 @@ class TUI:
         except ValueError:
             pass
         ctx.current().confirm = _confirm_host_shell
+        ctx.current().ask_text = self._ask_text
         # 输入不再走旧的 _INPUT 队列;主 agent 的轮内输入由 _submit 追加到 pending_input。
         ctx.current().input_poll = None
         ui.set_tui(True)
@@ -510,6 +514,7 @@ class TUI:
             self.turn.join(timeout=3)
         ctx.current().cancel_event = None
         ctx.current().confirm = None
+        ctx.current().ask_text = None
         # 万一是异常路径退出来的,提示符 app 可能还开着;收掉它再关 stdout 代理。
         try:
             app = getattr(self.session, "app", None)
@@ -569,7 +574,13 @@ class TUI:
         if raw.strip().lower() in cli._EXIT_WORDS:
             raw = "/exit"
         if raw.lstrip().startswith("/"):
-            handled, should_exit = cli._handle_command(raw, self.messages)
+            try:
+                handled, should_exit = cli._handle_command(raw, self.messages)
+            except KeyboardInterrupt:
+                # 指令执行期间(如 /pick 等浏览器点选)按 Ctrl+C:
+                # 只打断这条指令,别让 KeyboardInterrupt 穿过 _submit 退出整个程序。
+                cli.console.print("(指令已中断)", style="dim")
+                return
             if should_exit:
                 self.exit = True
             elif not handled:
@@ -581,7 +592,11 @@ class TUI:
     def _run_pending_commands(self) -> None:
         while self.pending_commands and self.turn is None and not self.exit:
             text = self.pending_commands.pop(0)
-            handled, should_exit = cli._handle_command(text, self.messages)
+            try:
+                handled, should_exit = cli._handle_command(text, self.messages)
+            except KeyboardInterrupt:
+                cli.console.print("(指令已中断)", style="dim")
+                return
             if should_exit:
                 self.exit = True
                 return
@@ -645,6 +660,28 @@ class TUI:
                 cli.console.print("请输入 y(执行)或 n(拒绝)。", style="dim")
         finally:
             self.confirm = None
+
+    def _ask_text(self, prompt: str = "说明 > ") -> str | None:
+        """临时问一行用户输入(目前给 /pick 补元素说明用)。
+
+        指令在 `_submit` / `_run_pending_commands` 里执行,这时外层那次
+        `session.prompt()` 已经退出,所以可以同步再开一次 prompt。Ctrl+C / EOF
+        返回 None(放弃这次发送),**不能把 KeyboardInterrupt 放出去** ——
+        `_submit` 不在主循环的 try 里,放出去会把整个 TUI 循环带走。
+        """
+        from prompt_toolkit.formatted_text import FormattedText
+        self._asking = True
+        try:
+            try:
+                return self.session.prompt(
+                    FormattedText([("class:prompt", prompt)]))
+            except KeyboardInterrupt:
+                return None
+            except EOFError:
+                return None
+        finally:
+            self._asking = False
+            ui.note_prompt_exit()
 
     def _pre_confirm(self, req: _Confirm) -> None:
         from prompt_toolkit.application import get_app

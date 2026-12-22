@@ -338,6 +338,37 @@ def _poll_input(limit: int = 4) -> list[str]:
     return out
 
 
+def _ask_text(prompt: str = "说明 > ") -> str | None:
+    """临时问一行用户输入(目前给 /pick 补元素说明用)。
+
+    和 `_read_multiline` 的差别:这里 Enter 就提交,不需要空行结束。返回:
+      · 字符串(可能是空串,表示用户没写说明);
+      · None —— Ctrl+C 取消这次发送,或遇到真 EOF(下一轮输入循环照常退出)。
+    Ctrl+C 在这里**只取消当前这次发送**,不会退出程序 —— 和整个终端的约定一致。
+    """
+    need_prompt = True
+    while True:
+        try:
+            if need_prompt:
+                console.print(prompt, style="bold cyan", end="", markup=False)
+                need_prompt = False
+            item = _take_line(_IDLE_POLL)
+            if item is _IDLE:
+                continue
+            if item is None:
+                # 真正的 EOF 放回去:让后面的 _read_multiline 照常收到并退出,
+                # 不能在这一层把退出信号吞掉(否则管道输入会卡在等输入上)。
+                _INPUT.put(None)
+                sys.stdout.write("\n")
+                sys.stdout.flush()
+                return None
+            return item.rstrip("\r\n")
+        except KeyboardInterrupt:
+            sys.stdout.write("\n")
+            sys.stdout.flush()
+            return None
+
+
 # manual 模式下确认宿主机命令的超时:到点按拒绝。**不能无限等** —— 那会把一轮对话
 # 挂死,而且用户走开之后回来只会看到一条不知道等了多久的提示。
 _HOST_CONFIRM_TIMEOUT = 90.0
@@ -891,6 +922,9 @@ def _handle_command(text: str, messages: list[dict]) -> tuple[bool, bool]:
 def _session_loop() -> None:
     # 宿主机命令的确认钩子。信封由 _bootstrap_session 定,这里挂输入实现。
     ctx.current().confirm = _confirm_host_shell
+    # /pick 选中元素后的补充说明询问(Enter 提交,空串表示不写说明)。
+    # 管道/重定向时不问:每一行都是脚本里预置的输入,不能当成说明吃掉。
+    ctx.current().ask_text = _ask_text if sys.stdin.isatty() else None
     # 轮内也能直接打字:只有真终端才开。管道/重定向时每一行本来就算是下一轮输入,
     # 中途抽走会打乱脚本的预期(它们要的是"一行一轮")。
     if sys.stdin.isatty():

@@ -438,7 +438,7 @@ _PICK_ARM_JS = r"""
     try { window.__agentPicker.cleanup(); } catch (e) {}
   }
   document.querySelectorAll('[data-agent-picker-ui]').forEach((n) => n.remove());
-  const state = {result: null, cleanup: null};
+  const state = {result: null, cleanup: null, ready: false, released: false};
   window.__agentPicker = state;
 
   const box = document.createElement('div');
@@ -457,7 +457,34 @@ _PICK_ARM_JS = r"""
     whiteSpace: 'nowrap', maxWidth: '80vw', overflow: 'hidden',
     textOverflow: 'ellipsis',
   });
+  const bar = document.createElement('div');
+  bar.setAttribute('data-agent-picker-ui', 'bar');
+  Object.assign(bar.style, {
+    position: 'fixed', left: '50%', top: '10px', transform: 'translateX(-50%)',
+    zIndex: '2147483647', background: '#111', color: '#fff',
+    font: '13px/1.4 sans-serif', padding: '6px 10px', borderRadius: '6px',
+    display: 'flex', alignItems: 'center', gap: '8px',
+    pointerEvents: 'auto', boxShadow: '0 2px 8px rgba(0,0,0,0.3)',
+  });
+  const hint = document.createElement('span');
+  hint.textContent = '点选页面上的元素';
+  const cancelBtn = document.createElement('button');
+  cancelBtn.type = 'button';
+  cancelBtn.textContent = '取消 (Esc)';
+  Object.assign(cancelBtn.style, {
+    cursor: 'pointer', background: '#333', color: '#fff', border: '1px solid #666',
+    borderRadius: '4px', padding: '2px 8px', font: 'inherit',
+  });
+  cancelBtn.addEventListener('click', (ev) => {
+    ev.preventDefault();
+    ev.stopPropagation();
+    state.result = {cancelled: true};
+    state.ready = true;
+  });
+  bar.appendChild(hint);
+  bar.appendChild(cancelBtn);
   const host = document.documentElement || document.body;
+  host.appendChild(bar);
   host.appendChild(box);
   host.appendChild(tag);
 
@@ -465,6 +492,11 @@ _PICK_ARM_JS = r"""
   const esc = (s) => (window.CSS && CSS.escape)
     ? CSS.escape(String(s))
     : String(s).replace(/[^a-zA-Z0-9_-]/g, '\\$&');
+  const inPickerUI = (ev) => {
+    const path = ev.composedPath ? ev.composedPath() : [ev.target];
+    return path.some((n) => n && n.nodeType === 1
+      && n.hasAttribute && n.hasAttribute('data-agent-picker-ui'));
+  };
   const pickTarget = (ev) => {
     const path = ev.composedPath ? ev.composedPath() : [ev.target];
     for (const n of path) {
@@ -597,7 +629,7 @@ _PICK_ARM_JS = r"""
   };
   let hoverEl = null;
   const onMove = (ev) => {
-    if (state.result) return;
+    if (state.result || inPickerUI(ev)) return;
     const el = pickTarget(ev);
     if (el) {
       hoverEl = el;
@@ -610,22 +642,41 @@ _PICK_ARM_JS = r"""
     ev.stopImmediatePropagation();
   };
   const onDown = (ev) => {
-    if (ev.button !== 0 || state.result) return;
+    if (ev.button !== 0 || state.result || inPickerUI(ev)) return;
     const el = pickTarget(ev);
     if (!el) return;
     swallow(ev);
     state.result = describe(el);
+    state.ready = false;
+    state.released = false;
     draw(el);
   };
   const onSuppress = (ev) => {
+    if (inPickerUI(ev)) return;
     if (!state.result) return;
     swallow(ev);
+    if (state.result.cancelled) {
+      state.ready = true;
+      return;
+    }
+    if (ev.type === 'click') {
+      // click 也被吞掉之后才算完成:Python 侧要等到 ready 才 disarm,
+      // 否则可能在 mousedown 与 mouseup/click 之间把监听器摘掉,让点击漏给页面。
+      state.ready = true;
+    } else if (ev.type === 'mouseup' && !state.released) {
+      state.released = true;
+      // 拖拽等不会产生 click 的情况:给 click 一个机会,随后也标记完成。
+      setTimeout(() => {
+        if (state.result && !state.result.cancelled) state.ready = true;
+      }, 50);
+    }
   };
   const onKey = (ev) => {
     if (ev.key === 'Escape') {
       ev.preventDefault();
       ev.stopPropagation();
       state.result = {cancelled: true};
+      state.ready = true;
     }
   };
   const onScroll = () => {
@@ -648,6 +699,7 @@ _PICK_ARM_JS = r"""
     window.removeEventListener('scroll', onScroll, true);
     try { box.remove(); } catch (e) {}
     try { tag.remove(); } catch (e) {}
+    try { bar.remove(); } catch (e) {}
   };
   return true;
 }
@@ -656,7 +708,10 @@ _PICK_ARM_JS = r"""
 _PICK_POLL_JS = r"""
 () => {
   const s = window.__agentPicker;
-  return (s && s.result) ? s.result : null;
+  if (!s || !s.result) return null;
+  // 普通点选要等 click 也被吞掉(ready)再交给 Python;Esc 取消不用等。
+  if (s.result.cancelled) return s.result;
+  return s.ready ? s.result : null;
 }
 """
 
@@ -1383,6 +1438,12 @@ class _Worker:
 
     def _do_pick(self, wait_timeout: float = BROWSER_PICK_TIMEOUT) -> str:
         page = self._current_page()
+        # 用户常常刚在终端敲完 /pick,浏览器窗口还压在后面;先激活一下,
+        # 否则鼠标/键盘(Esc)事件根本送不到页面里。
+        try:
+            page.bring_to_front()
+        except Exception:  # noqa: BLE001 - 激活失败不阻挡选择
+            pass
         frames = self._page_frames(page)
         armed: list[tuple[int, Any]] = []
         for idx, frame in enumerate(frames):
@@ -2090,7 +2151,8 @@ def browser(action: str, url: str = "", ref: str = "", value: str = "",
         elif action == "pick":
             try:
                 ctx.out().print(
-                    "请在浏览器窗口中点击要选择的元素(按 Esc 取消)...", style="dim")
+                    "请在浏览器窗口中点击要选择的元素(按 Esc 或点页面顶部「取消」)...",
+                    style="dim")
             except Exception:  # noqa: BLE001
                 pass
             result = _run_action(
