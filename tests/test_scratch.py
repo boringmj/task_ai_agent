@@ -299,7 +299,8 @@ def test_switching_sessions_actually_moves_it(monkeypatch):
         assert agent_ctx.current().fs.scratch == (core.scratch_scope(now, "main"),), \
             "切了会话,主 agent 的草稿纸还指着上一个"
         # 提示词那一头也要跟上 —— 授权换了但提示词还说旧的,它就照旧往旧目录写
-        notice = ctx_.messages[-1]["content"]
+        notice = next((m.get("content", "") for m in ctx_.messages
+                       if m.get("role") == "system" and "会话切换提示" in str(m.get("content", ""))), "")
         assert core.scratch_scope(now, "main") in notice, "切换提示里也要说清新的是哪块"
 
 

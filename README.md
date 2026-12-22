@@ -43,7 +43,7 @@
 | **能改文件** | 行区间读取、行级编辑、写作前有体积护栏、删除进回收站可还原 |
 | **能看屏幕** | 截图、点击、键入、拖拽(直接作用于真实桌面,默认最克制的一类) |
 | **浏览器** | `browser`:用系统已安装的 Chrome/Edge + 独立 profile,操作真实网页(SPA/登录后/填表);文本快照 + ref,不把整页 HTML 塞进上下文;`file://` 与内网默认拦 |
-| **宿主机命令** | `host_shell`(默认关闭):授权目录 + 静态规则 + AI 审查 + 审计;自动模式拒绝时不阻塞;后台常驻命令有生命周期与完成通知 |
+| **宿主机命令** | `host_shell`(默认 manual 逐条确认):授权目录 + 静态规则 + AI 审查 + 审计;自动模式拒绝时不阻塞;后台常驻命令有生命周期与完成通知 |
 | **联网** | 默认走 DeepSeek 官方 Search / Fetch(网页转结构化 Markdown,官方不可用时回退本地抓取);第三方搜索/抓取作为可配置替代;另有下载、git |
 
 ## 快速开始
@@ -184,7 +184,7 @@ token 预算做确定性收缩(摘掉旧工具输出、截断超长消息,不调
 | --- | --- |
 | **文件** (11) | `read_file` `write_file` `append_file` `edit_lines` `insert_lines` `move_file` `list_files` `find_files` `grep_files` `get_current_directory` `get_current_time` |
 | **容器** (2) | `run_python` `run_command` —— 一次性容器,执行完即销毁 |
-| **宿主机** (2) | `host_shell`、`host_job`(仅主)—— 在宿主机上跑 PowerShell/bash;默认关闭,由 `/hostshell` 授权。后台常驻命令用 `background=true`,`host_job` 看输出/停止 |
+| **宿主机** (2) | `host_shell`、`host_job`(仅主)—— 在宿主机上跑 PowerShell/bash;默认 manual(逐条确认),由 `/hostshell` 切换/关闭。后台常驻命令用 `background=true`,`host_job` 看输出/停止 |
 | **虚拟机** (10) | `vm_start` `vm_status` `vm_run` `vm_push` `vm_pull` `vm_fetch` `vm_tcp` `vm_tunnel` `vm_tunnel_stop` `vm_ssh_login` |
 | **子 agent** (5) | `dispatch_task` `task_status` `finish_task` `resume_task`(仅主)、`suspend`(仅子) |
 | **回收站** (4) | `delete_file` `delete_dir` `restore_file` `purge_trash`(仅主) |
@@ -424,8 +424,9 @@ git -C workspace config --local --get-regexp \
 
 ### 宿主机命令(host_shell)
 
-`host_shell` 默认**关闭**。打开它等于把「在这台机器上执行命令」交给 agent,所以它不是
-一个开关,而是一套授权:
+`host_shell` 默认 **manual(手动审查)**:每条非只读命令都会先停下来让你确认 y/n,
+只读白名单命令直接放行。它等于把「在这台机器上执行命令」交给 agent,所以不是一个开关,
+而是一套授权;不想用就 `/hostshell off` 关闭:
 
 - **模式由用户定**:`off` / `manual`(逐条确认)/ `auto`(规则 + AI 审查,拒绝不等待)/
   `trusted`(只保留硬拒和授权信封)。只能通过 `/hostshell` 改;工具参数改不了,长期记忆

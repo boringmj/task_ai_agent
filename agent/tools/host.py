@@ -280,7 +280,7 @@ def host_shell(command: str, purpose: str, cwd: str | None = None,
     env = current_envelope()
     if env.mode == "off":
         return ("错误:宿主机命令当前关闭。需要时让用户用 `/hostshell manual|auto|trusted`"
-                "打开(默认是 off);能用容器或虚拟机完成的命令不要走这里。")
+                "打开(默认是 manual);能用容器或虚拟机完成的命令不要走这里。")
     if ctx.current().is_sub:
         return "错误:host_shell 只给主 agent。子 agent 需要宿主机操作时,用 suspend 交给主 agent。"
 

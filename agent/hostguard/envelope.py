@@ -78,10 +78,11 @@ def _dirs_from_env() -> tuple[Path, ...]:
 class Envelope:
     """一次会话的宿主机授权。
 
-    字段全是"限制"而不是"开关":默认值取最保守的一档,要放开得由用户显式改。
+    字段全是"限制"而不是"开关":默认取手动审查(每条非只读命令都要用户确认),
+    要完全关闭或进一步放开都得由用户显式改。
     """
 
-    mode: str = "off"                 # off / manual / auto / trusted
+    mode: str = "manual"              # off / manual / auto / trusted
     allow_dirs: tuple[Path, ...] = (ROOT,)
     # 联网。**默认跟随模式**:auto/trusted 一进来就开(见 `from_env` 和 /hostshell),
     # 显式 `/hostshell network off` 或 `HOST_SHELL_NETWORK=0` 可以关掉。
@@ -138,7 +139,7 @@ def network_default(mode: str) -> bool:
 
 def from_env() -> Envelope:
     """按 `.env` 拼一份信封。**每次现读**,不在导入时冻结 —— 测试要能改环境变量。"""
-    mode = os.environ.get("HOST_SHELL_MODE", "off").strip().lower()
+    mode = os.environ.get("HOST_SHELL_MODE", "manual").strip().lower()
     return Envelope(
         mode=mode,
         allow_dirs=_dirs_from_env(),
@@ -171,7 +172,7 @@ def set_envelope(env: Envelope) -> Envelope:
 
 
 # **按会话记住用户给过的授权。** `/switch` 会换到另一段对话,而授权是用户针对那段
-# 对话做的决定 —— 切走再切回来不该悄悄退回 .env 默认值(默认是 off)。只在进程内记;
+# 对话做的决定 —— 切走再切回来不该悄悄退回 .env 默认值(默认是 manual)。只在进程内记;
 # 重启后回到 `.env` 的启动默认,重新由用户点开。
 _SESSION_ENVELOPES: dict[str, Envelope] = {}
 

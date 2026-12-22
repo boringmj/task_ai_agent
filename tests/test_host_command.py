@@ -35,6 +35,17 @@ def test_status_contains_modes():
     assert "off" in out and "manual" in out and "auto" in out and "trusted" in out
 
 
+def test_default_mode_is_manual_review(monkeypatch):
+    """没配 HOST_SHELL_MODE 时默认 manual:能用,但每条非只读命令都要用户确认。"""
+    monkeypatch.delenv("HOST_SHELL_MODE", raising=False)
+    monkeypatch.delenv("HOST_SHELL_NETWORK", raising=False)
+    env = he.from_env()
+    assert env.mode == "manual"
+    assert env.network is False
+    assert Envelope().mode == "manual"
+    assert he.prompt_section(env).startswith("# 宿主机命令")
+
+
 def test_turn_on_auto_and_sync_prompt():
     out, msgs, c = _run("/hostshell auto")
     assert "auto" in out

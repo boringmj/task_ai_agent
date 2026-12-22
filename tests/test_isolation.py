@@ -201,8 +201,10 @@ def test_switching_sessions_does_not_drag_the_old_conversation_along(monkeypatch
     assert "新会话的一句家常话" in joined, "新会话的历史该在"
     assert "代号紫罗兰" not in joined, "**旧会话的内容跟过来了** —— 那才是真的串了"
     assert "记住了" not in joined, "旧会话的回复也不该在"
-    assert messages[-1]["role"] == "system" and new_session in messages[-1]["content"]
-    assert "接不上就直接问" in messages[-1]["content"], \
+    notices = [m for m in messages if m.get("role") == "system"
+               and new_session in str(m.get("content", ""))]
+    assert notices, "缺少新会话的切换提示"
+    assert "接不上就直接问" in notices[-1]["content"], \
         "提示该给的是「接不上就问」,不是去指一段它看不见的对话"
 
 
