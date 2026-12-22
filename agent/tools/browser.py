@@ -59,6 +59,9 @@ BROWSER_DOWNLOAD_MAX_BYTES = int(os.environ.get(
 BROWSER_DOWNLOAD_TIMEOUT = float(os.environ.get("BROWSER_DOWNLOAD_TIMEOUT", "300"))
 # pick 动作等待用户在浏览器里点选元素的时长(秒);按 Esc 或 Ctrl+C 可提前结束
 BROWSER_PICK_TIMEOUT = float(os.environ.get("BROWSER_PICK_TIMEOUT", "120"))
+# /pick 选中元素后页内编辑框等待用户点「发送」的时长(秒);超时按未填说明继续
+BROWSER_PICK_NOTE_TIMEOUT = float(
+    os.environ.get("BROWSER_PICK_NOTE_TIMEOUT", "300"))
 # 页面操作的默认等待(毫秒),别设太长 —— 卡住时用户按 Ctrl+C 也要等它超时回来
 BROWSER_ACTION_TIMEOUT_MS = int(BROWSER_TIMEOUT * 1000)
 
@@ -433,13 +436,18 @@ _SETTLE_JS = r"""
 # 保证「点选元素」不会触发页面自己的跳转或按钮逻辑。shadow DOM 用 composedPath
 # 找真实内部元素;封闭 shadow root 拿不到内部元素,只能选中宿主。
 _PICK_ARM_JS = r"""
-() => {
+(opts) => {
+  const wantNote = !!(opts && opts.note);
   if (window.__agentPicker && window.__agentPicker.cleanup) {
     try { window.__agentPicker.cleanup(); } catch (e) {}
   }
   document.querySelectorAll('[data-agent-picker-ui]').forEach((n) => n.remove());
-  const state = {result: null, cleanup: null, ready: false, released: false};
+  const state = {
+    result: null, cleanup: null, ready: false, released: false,
+    phase: 'picking', noteMode: wantNote, targetEl: null, lastRect: null,
+  };
   window.__agentPicker = state;
+  let editorHost = null;
 
   const box = document.createElement('div');
   box.setAttribute('data-agent-picker-ui', 'box');
@@ -467,7 +475,7 @@ _PICK_ARM_JS = r"""
     pointerEvents: 'auto', boxShadow: '0 2px 8px rgba(0,0,0,0.3)',
   });
   const hint = document.createElement('span');
-  hint.textContent = '点选页面上的元素';
+  hint.textContent = wantNote ? '点选页面上的元素,随后可在页面里补充说明' : '点选页面上的元素';
   const cancelBtn = document.createElement('button');
   cancelBtn.type = 'button';
   cancelBtn.textContent = '取消 (Esc)';
@@ -475,11 +483,18 @@ _PICK_ARM_JS = r"""
     cursor: 'pointer', background: '#333', color: '#fff', border: '1px solid #666',
     borderRadius: '4px', padding: '2px 8px', font: 'inherit',
   });
+  const cancelPick = () => {
+    if (state.phase === 'done') return;
+    state.result = {cancelled: true};
+    state.ready = true;
+    state.phase = 'done';
+    try { bar.style.display = 'none'; } catch (e) {}
+    try { if (editorHost) editorHost.style.display = 'none'; } catch (e) {}
+  };
   cancelBtn.addEventListener('click', (ev) => {
     ev.preventDefault();
     ev.stopPropagation();
-    state.result = {cancelled: true};
-    state.ready = true;
+    cancelPick();
   });
   bar.appendChild(hint);
   bar.appendChild(cancelBtn);
@@ -627,6 +642,154 @@ _PICK_ARM_JS = r"""
     tag.style.left = Math.max(0, Math.min(window.innerWidth - 120, r.left)) + 'px';
     tag.style.top = (r.top >= 22 ? r.top - 20 : r.bottom + 2) + 'px';
   };
+  const elementLabel = (info) => {
+    let label = (info && info.tag) || 'element';
+    if (info && info.id) label += '#' + info.id;
+    if (info && info.classes && info.classes.length) {
+      label += '.' + info.classes.slice(0, 2).join('.');
+    }
+    return label;
+  };
+  const placeEditor = () => {
+    if (!editorHost) return;
+    let r = null;
+    try {
+      if (state.targetEl && state.targetEl.isConnected) {
+        r = state.targetEl.getBoundingClientRect();
+      }
+    } catch (e) {}
+    if (!r) r = state.lastRect;
+    if (!r) return;
+    const vw = window.innerWidth || 1024;
+    const vh = window.innerHeight || 768;
+    const w = Math.min(360, Math.max(240, vw - 16));
+    editorHost.style.width = w + 'px';
+    let h = 170;
+    try {
+      const hr = editorHost.getBoundingClientRect();
+      if (hr && hr.height) h = hr.height;
+    } catch (e) {}
+    const left = Math.min(Math.max(8, r.left), Math.max(8, vw - w - 8));
+    let top = r.bottom + 8;
+    if (top + h > vh - 8) {
+      const above = r.top - h - 8;
+      top = above >= 8 ? above : Math.max(8, vh - h - 8);
+    }
+    editorHost.style.left = Math.round(left) + 'px';
+    editorHost.style.top = Math.round(top) + 'px';
+  };
+  const showEditor = () => {
+    if (editorHost) return;
+    const info = state.result || {};
+    try {
+      editorHost = document.createElement('div');
+      editorHost.setAttribute('data-agent-picker-ui', 'editor');
+      Object.assign(editorHost.style, {
+        position: 'fixed', zIndex: '2147483647', pointerEvents: 'auto',
+        width: '360px',
+        fontFamily: 'system-ui, -apple-system, "Segoe UI", sans-serif',
+      });
+      // closed shadow root:页面自己的 CSS 进不来,也不容易从页面里读到输入框。
+      const root = editorHost.attachShadow
+        ? editorHost.attachShadow({mode: 'closed'})
+        : editorHost;
+      const style = document.createElement('style');
+      style.textContent = `
+        .card { box-sizing: border-box; background: #fff; color: #111;
+          border: 1px solid #d0d7de; border-radius: 8px;
+          box-shadow: 0 6px 24px rgba(0,0,0,.28); padding: 10px;
+          font: 13px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+        .title { font-weight: 600; margin-bottom: 6px; word-break: break-all; }
+        textarea { box-sizing: border-box; width: 100%; min-height: 66px; resize: vertical;
+          padding: 6px 8px; border: 1px solid #b6bec8; border-radius: 5px;
+          font: inherit; color: #111; background: #fff; outline: none; }
+        textarea:focus { border-color: #2563eb; box-shadow: 0 0 0 2px rgba(37,99,235,.18); }
+        .row { display: flex; justify-content: flex-end; align-items: center;
+          gap: 8px; margin-top: 8px; }
+        .tip { margin-right: auto; color: #6b7280; font-size: 11px; }
+        button { cursor: pointer; font: inherit; padding: 4px 12px; border-radius: 5px;
+          border: 1px solid #b6bec8; background: #f6f8fa; color: #111; }
+        button.primary { background: #2563eb; border-color: #2563eb; color: #fff; }
+      `;
+      const card = document.createElement('div');
+      card.className = 'card';
+      const title = document.createElement('div');
+      title.className = 'title';
+      title.textContent = '已选中 ' + elementLabel(info) + ',补充说明(可留空):';
+      const input = document.createElement('textarea');
+      input.maxLength = 2000;
+      input.rows = 3;
+      input.placeholder = '想对这个元素做什么?(Ctrl+Enter 发送)';
+      const row = document.createElement('div');
+      row.className = 'row';
+      const tip = document.createElement('span');
+      tip.className = 'tip';
+      tip.textContent = 'Ctrl+Enter 发送';
+      const cancel = document.createElement('button');
+      cancel.type = 'button';
+      cancel.textContent = '取消';
+      const send = document.createElement('button');
+      send.type = 'button';
+      send.className = 'primary';
+      send.textContent = '发送';
+      const finishNote = (note) => {
+        if (state.phase !== 'editing') return;
+        state.result.note = note;
+        state.phase = 'done';
+        try { editorHost.style.display = 'none'; } catch (e) {}
+        try { bar.style.display = 'none'; } catch (e) {}
+      };
+      cancel.addEventListener('click', (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        cancelPick();
+      });
+      send.addEventListener('click', (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        let text = '';
+        try { text = String(input.value || ''); } catch (e) {}
+        finishNote(text.slice(0, 2000));
+      });
+      input.addEventListener('keydown', (ev) => {
+        if (ev.isComposing) return;
+        if (ev.key === 'Enter' && (ev.ctrlKey || ev.metaKey)) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          finishNote(String(input.value || '').slice(0, 2000));
+        }
+      });
+      row.appendChild(tip);
+      row.appendChild(cancel);
+      row.appendChild(send);
+      card.appendChild(title);
+      card.appendChild(input);
+      card.appendChild(row);
+      root.appendChild(style);
+      root.appendChild(card);
+      host.appendChild(editorHost);
+      try { input.focus({preventScroll: true}); }
+      catch (e) { try { input.focus(); } catch (e2) {} }
+      placeEditor();
+      setTimeout(placeEditor, 0);
+    } catch (e) {
+      // 极端情况下画不出编辑框:按没有说明继续,别把已选中的元素丢掉。
+      try { if (editorHost && editorHost.parentNode) editorHost.remove(); } catch (e2) {}
+      editorHost = null;
+      if (state.result && !state.result.cancelled) state.result.note = '';
+      state.phase = 'done';
+    }
+  };
+  const finishSelection = () => {
+    if (!state.result || state.result.cancelled || state.phase !== 'picking') return;
+    state.ready = true;
+    if (wantNote) {
+      state.phase = 'editing';
+      showEditor();
+    } else {
+      state.phase = 'done';
+    }
+  };
   let hoverEl = null;
   const onMove = (ev) => {
     if (state.result || inPickerUI(ev)) return;
@@ -642,45 +805,62 @@ _PICK_ARM_JS = r"""
     ev.stopImmediatePropagation();
   };
   const onDown = (ev) => {
-    if (ev.button !== 0 || state.result || inPickerUI(ev)) return;
+    if (inPickerUI(ev)) return;
+    if (state.phase === 'editing') {
+      swallow(ev);
+      return;
+    }
+    if (ev.button !== 0 || state.result) return;
     const el = pickTarget(ev);
     if (!el) return;
     swallow(ev);
     state.result = describe(el);
     state.ready = false;
     state.released = false;
+    state.phase = 'picking';
+    state.targetEl = el;
+    try { state.lastRect = el.getBoundingClientRect(); } catch (e) {}
     draw(el);
   };
   const onSuppress = (ev) => {
     if (inPickerUI(ev)) return;
+    if (state.phase === 'editing') {
+      swallow(ev);
+      return;
+    }
     if (!state.result) return;
     swallow(ev);
     if (state.result.cancelled) {
       state.ready = true;
+      state.phase = 'done';
       return;
     }
     if (ev.type === 'click') {
       // click 也被吞掉之后才算完成:Python 侧要等到 ready 才 disarm,
       // 否则可能在 mousedown 与 mouseup/click 之间把监听器摘掉,让点击漏给页面。
-      state.ready = true;
+      finishSelection();
     } else if (ev.type === 'mouseup' && !state.released) {
       state.released = true;
       // 拖拽等不会产生 click 的情况:给 click 一个机会,随后也标记完成。
-      setTimeout(() => {
-        if (state.result && !state.result.cancelled) state.ready = true;
-      }, 50);
+      setTimeout(() => { finishSelection(); }, 50);
     }
   };
   const onKey = (ev) => {
-    if (ev.key === 'Escape') {
-      ev.preventDefault();
-      ev.stopPropagation();
-      state.result = {cancelled: true};
-      state.ready = true;
-    }
+    if (ev.isComposing || ev.key !== 'Escape') return;
+    if (state.phase === 'done') return;
+    ev.preventDefault();
+    ev.stopPropagation();
+    cancelPick();
   };
   const onScroll = () => {
+    if (state.phase === 'editing') {
+      placeEditor();
+      return;
+    }
     if (hoverEl && !state.result) draw(hoverEl);
+  };
+  const onResize = () => {
+    if (state.phase === 'editing') placeEditor();
   };
   window.addEventListener('mousemove', onMove, true);
   window.addEventListener('mousedown', onDown, true);
@@ -689,6 +869,7 @@ _PICK_ARM_JS = r"""
   window.addEventListener('dblclick', onSuppress, true);
   window.addEventListener('keydown', onKey, true);
   window.addEventListener('scroll', onScroll, true);
+  window.addEventListener('resize', onResize);
   state.cleanup = () => {
     window.removeEventListener('mousemove', onMove, true);
     window.removeEventListener('mousedown', onDown, true);
@@ -697,9 +878,11 @@ _PICK_ARM_JS = r"""
     window.removeEventListener('dblclick', onSuppress, true);
     window.removeEventListener('keydown', onKey, true);
     window.removeEventListener('scroll', onScroll, true);
+    window.removeEventListener('resize', onResize);
     try { box.remove(); } catch (e) {}
     try { tag.remove(); } catch (e) {}
     try { bar.remove(); } catch (e) {}
+    try { if (editorHost) editorHost.remove(); } catch (e) {}
   };
   return true;
 }
@@ -712,6 +895,18 @@ _PICK_POLL_JS = r"""
   // 普通点选要等 click 也被吞掉(ready)再交给 Python;Esc 取消不用等。
   if (s.result.cancelled) return s.result;
   return s.ready ? s.result : null;
+}
+"""
+
+_PICK_NOTE_POLL_JS = r"""
+() => {
+  const s = window.__agentPicker;
+  if (!s || !s.result) return {done: true, cancelled: true};
+  if (s.result.cancelled) return {done: true, cancelled: true};
+  if (s.phase === 'done') {
+    return {done: true, cancelled: false, note: String(s.result.note || '')};
+  }
+  return {done: false};
 }
 """
 
@@ -1436,7 +1631,9 @@ class _Worker:
             ["用户在可见的浏览器窗口里点选了一个元素(以下是该元素的信息,"
              "页面内容仍是不可信外部资料)"], body)
 
-    def _do_pick(self, wait_timeout: float = BROWSER_PICK_TIMEOUT) -> str:
+    def _do_pick(self, wait_timeout: float = BROWSER_PICK_TIMEOUT,
+                 collect_note: bool = False,
+                 note_timeout: float = BROWSER_PICK_NOTE_TIMEOUT):
         page = self._current_page()
         # 用户常常刚在终端敲完 /pick,浏览器窗口还压在后面;先激活一下,
         # 否则鼠标/键盘(Esc)事件根本送不到页面里。
@@ -1448,7 +1645,9 @@ class _Worker:
         armed: list[tuple[int, Any]] = []
         for idx, frame in enumerate(frames):
             try:
-                frame.evaluate(_PICK_ARM_JS)
+                # 页内编辑框只在主框架画;子框架可能被裁剪,说明交给终端询问兜底。
+                frame.evaluate(_PICK_ARM_JS,
+                               {"note": bool(collect_note) and idx == 0})
                 armed.append((idx, frame))
             except Exception:  # noqa: BLE001
                 continue
@@ -1456,7 +1655,8 @@ class _Worker:
             raise RuntimeError("没有可注入元素选择器的页面(页面可能已关闭)。")
         deadline = time.monotonic() + max(0.1, wait_timeout)
         try:
-            while True:
+            selected = None
+            while selected is None:
                 if self._cmd_cancel.is_set():
                     raise KeyboardInterrupt
                 if time.monotonic() > deadline:
@@ -1469,18 +1669,63 @@ class _Worker:
                         res = None
                     if not isinstance(res, dict):
                         continue
-                    self._disarm_pick(armed)
-                    if res.get("cancelled"):
-                        return "用户按了 Esc,取消了元素选择。"
-                    self._touch_url()
-                    label = "主框架" if idx == 0 else f"子框架 f{idx}"
-                    return self._format_picked(res, label)
+                    selected = (idx, frame, res)
+                    break
+                if selected is not None:
+                    break
                 if page.is_closed():
                     raise RuntimeError("页面已关闭,元素选择被取消。")
                 try:
                     page.wait_for_timeout(100)
                 except Exception:  # noqa: BLE001
                     time.sleep(0.1)
+            idx, sel_frame, res = selected
+            if res.get("cancelled"):
+                if collect_note:
+                    return "用户取消了元素选择,没有交给 AI。", None
+                return "用户按了 Esc,取消了元素选择。"
+            if not collect_note:
+                self._disarm_pick(armed)
+                self._touch_url()
+                label = "主框架" if idx == 0 else f"子框架 f{idx}"
+                return self._format_picked(res, label)
+            # /pick:主框架已在页内弹编辑框,等用户发送/取消;其他框架先收掉,
+            # 免得用户在别处点击又选出一个元素。
+            self._disarm_pick([(i, f) for i, f in armed if i != idx])
+            armed = [(idx, sel_frame)]
+            note: str | None
+            if idx != 0:
+                note = None      # 子框架没有页内编辑框:让命令层回退终端询问
+            else:
+                note = ""
+                note_deadline = time.monotonic() + max(0.1, note_timeout)
+                while True:
+                    if self._cmd_cancel.is_set():
+                        raise KeyboardInterrupt
+                    if time.monotonic() > note_deadline:
+                        # 元素已经选中了,超时按未填写说明继续,别把选择丢掉
+                        break
+                    try:
+                        out = sel_frame.evaluate(_PICK_NOTE_POLL_JS)
+                    except Exception:  # noqa: BLE001
+                        if page.is_closed():
+                            raise RuntimeError("页面已关闭,元素选择被取消。")
+                        out = {"done": True, "cancelled": True}
+                    if not isinstance(out, dict):
+                        out = {"done": True, "cancelled": True}
+                    if out.get("done"):
+                        if out.get("cancelled"):
+                            return "用户取消了元素发送,没有交给 AI。", None
+                        note = str(out.get("note") or "")
+                        break
+                    try:
+                        page.wait_for_timeout(100)
+                    except Exception:  # noqa: BLE001
+                        time.sleep(0.1)
+                self._disarm_pick(armed)
+            self._touch_url()
+            label = "主框架" if idx == 0 else f"子框架 f{idx}"
+            return (self._format_picked(res, label), note)
         finally:
             self._disarm_pick(armed)
 
@@ -2019,7 +2264,8 @@ def browser(action: str, url: str = "", ref: str = "", value: str = "",
             amount: int = 600, tab: int | None = None, path: str = "",
             dest: str = "", overwrite: bool = False,
             full_page: bool = False, new_tab: bool = False,
-            allow_private: bool = False, confirm: bool = False) -> str:
+            allow_private: bool = False, confirm: bool = False,
+            in_page_note: bool = False) -> str | tuple[str, str | None]:
     """browser 工具的入口:校验参数、走过审计、把动作投给浏览器线程。"""
     action = (action or "").strip().lower()
     if action not in _ACTIONS:
@@ -2150,14 +2396,27 @@ def browser(action: str, url: str = "", ref: str = "", value: str = "",
             result = _run_action("snapshot", sid)
         elif action == "pick":
             try:
-                ctx.out().print(
-                    "请在浏览器窗口中点击要选择的元素(按 Esc 或点页面顶部「取消」)...",
-                    style="dim")
+                if in_page_note:
+                    ctx.out().print(
+                        "请在浏览器窗口中点击要选择的元素;选中后可在页面里补充说明"
+                        "(Ctrl+Enter 发送;Esc 或顶部「取消」取消)...", style="dim")
+                else:
+                    ctx.out().print(
+                        "请在浏览器窗口中点击要选择的元素"
+                        "(按 Esc 或点页面顶部「取消」)...", style="dim")
             except Exception:  # noqa: BLE001
                 pass
-            result = _run_action(
-                "pick", sid, timeout=BROWSER_PICK_TIMEOUT + 5.0,
-                wait_timeout=BROWSER_PICK_TIMEOUT)
+            if in_page_note:
+                result = _run_action(
+                    "pick", sid,
+                    timeout=BROWSER_PICK_TIMEOUT + BROWSER_PICK_NOTE_TIMEOUT + 5.0,
+                    wait_timeout=BROWSER_PICK_TIMEOUT,
+                    collect_note=True,
+                    note_timeout=BROWSER_PICK_NOTE_TIMEOUT)
+            else:
+                result = _run_action(
+                    "pick", sid, timeout=BROWSER_PICK_TIMEOUT + 5.0,
+                    wait_timeout=BROWSER_PICK_TIMEOUT)
         elif action == "click":
             result = _run_action("click", sid, ref=ref)
         elif action == "fill":

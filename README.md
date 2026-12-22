@@ -228,7 +228,7 @@ token 预算做确定性收缩(摘掉旧工具输出、截断超长消息,不调
 | `/tokens` | 上下文占用、本轮用量、本会话累计(含缓存命中)。累计账存在 `sessions/<会话>/usage.json`,重启后仍在;`/new` 会归零 |
 | `/ops [条数\|路径片段\|all]` | 操作审计:本会话里 AI(含子 agent)动过哪些文件、成功与否。只记文件的读写删移(grep/find 这类批量遍历不记);账在 `sessions/<会话>/ops.jsonl`,工作区外,模型够不到。`/new` 之后默认只显示重置之后的记录,旧账不删(`/ops all` 看全部)。**这条指令不进模型的提示词** —— 它是用户自己核对用的 |
 | `/snap [diff\|快照号\|all]` | 每轮快照:**本轮 AI 真动过文件才拍**(纯聊天轮零开销),拍进会话目录里的**影子 git 仓库**(`sessions/<会话>/shadow.git`,不碰你自己的 git;没装 git 自动停用)。每轮是一对:`before:` 轮前基线 + `after:` 轮后状态,**AI 碰过哪些文件 = 两张之间的 diff** —— 所以 `/snap <号>` 只列这些文件,恢复命令也只动这些文件(不会把你手改的东西一起抹掉);`/snap diff` 看快照之后又变了什么。`/new` 之后默认只列重置后的新快照,旧快照不删(`/snap all` 可看,旧快照号也能直接查/恢复)。同样不进模型的提示词 |
-| `/pick` | 在 agent 已打开的浏览器窗口里手动点选一个元素(移动高亮、点击选中、Esc/Ctrl+C 取消);选中后可补一句想做什么(直接回车=不写说明,Ctrl+C 取消发送),元素信息和说明一起作为 `[系统]` 消息交给 AI。需浏览器已打开;`BROWSER_PICK_TIMEOUT` 调等待上限 |
+| `/pick` | 在 agent 已打开的浏览器窗口里手动点选一个元素(移动高亮、点击选中、Esc/Ctrl+C 取消);选中后元素旁弹出带焦点的页内编辑框,可输入说明后点「发送」/按 Ctrl+Enter(留空=只交元素,「取消」/Esc=放弃),元素信息和说明一起作为 `[系统]` 消息交给 AI;子框架内选中时改在终端询问说明。需浏览器已打开;`BROWSER_PICK_TIMEOUT` 调点选上限,`BROWSER_PICK_NOTE_TIMEOUT` 调编辑框等待上限 |
 | `/subtasks [任务号] [enter\|kill\|log\|all\|off]` | 看子 agent 在干什么 / 接管它 / 叫停它;不带参数的清单末尾给本会话所有子 agent 的合计用量(含已关闭的) |
 | `/sessions` | 列出这个工作区的全部会话:标题、最后使用时间、当前是哪个 |
 | `/switch [会话id\|new]` | 切换会话(连带换它自己的虚拟机磁盘) |
@@ -279,6 +279,7 @@ token 预算做确定性收缩(摘掉旧工具输出、截断超长消息,不调
 | `BROWSER_SNAPSHOT_MAX_REFS` | `200` | `snapshot` 最多列出的可交互元素数 |
 | `BROWSER_DOWNLOAD_MAX_BYTES` / `BROWSER_DOWNLOAD_TIMEOUT` | `104857600` / `300` | 单次下载字节上限(默认 100MB)/ 下载动作等待上限(秒) |
 | `BROWSER_PICK_TIMEOUT` | `120` | `pick` 等用户在浏览器里点选元素的时长(秒),Esc/Ctrl+C 可提前取消 |
+| `BROWSER_PICK_NOTE_TIMEOUT` | `300` | `/pick` 选中后页内编辑框等用户点「发送」的时长(秒),超时按未填写说明继续 |
 | `MAX_FETCH_CHARS` | `200000` | `fetch_text`(原样抓取)的文本上限;比旧版的 3MB 小得多,避免一次撑爆上下文 |
 | `DOCKER_IMAGE` | `python:3.11-slim` | 容器镜像 |
 | `DOCKER_CMD_TIMEOUT` | `180` | 容器里一条命令的默认时限(秒);也能在调用里传 `timeout` 临时放宽 |

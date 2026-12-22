@@ -62,17 +62,19 @@ def _queue_pick_for_ai(result: str, note: str) -> None:
     "/pick",
     "在 agent 已打开的浏览器窗口里手动点选一个元素,可再补一句说明,一起交给 AI。",
     usage="""
-/pick            进入元素选择模式:移动鼠标会高亮元素,点一下选中;按 Esc 或终端 Ctrl+C 取消。
+/pick            进入元素选择模式:移动鼠标会高亮元素,点一下选中;Esc 或终端 Ctrl+C 取消。
                  默认最多等 120 秒(BROWSER_PICK_TIMEOUT 可调)。点选不会触发页面本身的点击/跳转。
-                 选中后终端只显示选中的元素摘要,再让你输入一句补充说明:
-                   · 输入说明后回车:说明和元素信息一起作为系统消息交给 AI;
-                   · 直接回车(留空):只把元素信息交给 AI;
-                   · Ctrl+C:取消这次发送,不交给 AI。
-                 说明最多保留 2000 字,过长会截断。需要浏览器窗口已经打开(先让 AI 打开页面);
+                 选中后元素旁会弹出页内编辑框(自动聚焦):
+                   · 输入说明后点「发送」或按 Ctrl+Enter:说明和元素信息一起交给 AI;
+                   · 留空点「发送」:只把元素信息交给 AI;
+                   · 点「取消」或按 Esc:放弃发送,不交给 AI。
+                 说明最多保留 2000 字,过长会截断;编辑框最多等 300 秒
+                 (BROWSER_PICK_NOTE_TIMEOUT 可调),超时按未填说明继续。
+                 元素在子框架(iframe)里时改在终端询问说明。需要浏览器窗口已经打开(先让 AI 打开页面);
                  也可以直接对 AI 说「我点一个元素给你看」。
 """,
     hint="用户想自己手动在浏览器里点选元素给 AI 看、不想让 AI 先调 browser pick,"
-         "或 AI 没调用 pick 时,可建议用户敲 /pick(选中后还可以补一句想做什么)。",
+         "或 AI 没调用 pick 时,可建议用户敲 /pick(选中后可在页面里补一句想做什么)。",
 )
 def cmd_pick(c: Context) -> str:
     """用户侧的 pick 入口:阻塞等待点选(期间终端没有提示符,靠浏览器和 Ctrl+C 取消)。"""
@@ -83,7 +85,7 @@ def cmd_pick(c: Context) -> str:
         return ("浏览器还没有打开。请先让 AI 用 browser 打开一个页面,再敲 /pick;"
                 "也可以直接对 AI 说「我点一个元素给你看」,由它调 browser 的 pick 动作。")
     try:
-        result = browser_tool.browser("pick")
+        picked = browser_tool.browser("pick", in_page_note=True)
     except KeyboardInterrupt:
         # TUI 里命令跑在主线程;Ctrl+C 会在 _wait_future 里取消浏览器线程后抛出,
         # 必须在这里接住 —— 否则 KeyboardInterrupt 会穿过 _submit 把整个 TUI 带走。
@@ -92,14 +94,26 @@ def cmd_pick(c: Context) -> str:
         return f"元素选择超时:{exc}"
     except Exception as exc:  # noqa: BLE001 - 用户指令不能把终端会话带崩
         return f"元素选择失败:{type(exc).__name__}: {exc}"
+    if isinstance(picked, tuple):
+        result, page_note = picked
+    else:  # 兼容测试/旧调用返回的纯字符串
+        result, page_note = picked, None
     if not isinstance(result, str) or "点选了一个元素" not in result:
-        # Esc 取消 / 页面已关闭等:只是取消或普通提示,不送给 AI
+        # 取消 / 页面已关闭等:只是取消或普通提示,不送给 AI
         return result
     me = agent_ctx.current()
     brief = _pick_brief(result)
+    if page_note is not None:
+        # 页内编辑框填写的说明(空串 = 用户留空直接发送);终端只给元素摘要
+        note = _clean_pick_note(page_note)
+        _queue_pick_for_ai(result, note)
+        c.events.add("user_pick")
+        tail = "已把选中的元素和补充说明交给 AI。" if note else "已把选中的元素交给 AI。"
+        return brief + "\n" + tail
+    # 子框架等页内编辑框未启用的情形:回退到终端问一句说明
     ask = getattr(me, "ask_text", None)
     if not callable(ask):
-        # 非交互环境(管道/测试):不问说明,保持旧的直接发送行为
+        # 非交互环境(管道/测试):不问说明,直接发送元素信息
         _queue_pick_for_ai(result, "")
         c.events.add("user_pick")
         return brief
