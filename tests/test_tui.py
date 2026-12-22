@@ -701,3 +701,67 @@ def test_should_wake_only_for_confirm_requests(monkeypatch):
 
     t.confirm = tui._Confirm(title="t", body="b", deadline=time.time() + 5)
     assert t._should_wake() is False, "正在等 y/n,别把确认提示符踢掉"
+
+
+# ============================== 本机命令快捷方式(! / !!) ==============================
+
+def _fake_shell_run(cmd):
+    from agent import user_shell
+    return user_shell.ShellRun(command=cmd, cwd=cli.ROOT, code=0,
+                               stdout="ok\n", stderr="", elapsed=0.1)
+
+
+def test_bang_command_runs_and_starts_ai_turn(monkeypatch):
+    _quiet(monkeypatch)
+    from agent import user_shell
+    monkeypatch.setattr(user_shell, "run_command", _fake_shell_run)
+    monkeypatch.setattr(tasks, "attached", lambda: None)
+    c = ctx.AgentCtx(role="main")
+    with ctx.use(c):
+        t = tui.TUI([], "s")
+        started = []
+        monkeypatch.setattr(t, "_start_turn", lambda text: started.append(text))
+        t._submit("!echo hi")
+
+    assert started == [None]
+    assert len(c.pending_input) == 1
+    assert c.pending_input[0].startswith("[系统]")
+
+
+def test_double_bang_command_does_not_start_a_turn(monkeypatch):
+    _quiet(monkeypatch)
+    from agent import user_shell
+    monkeypatch.setattr(user_shell, "run_command", _fake_shell_run)
+    monkeypatch.setattr(tasks, "attached", lambda: None)
+    c = ctx.AgentCtx(role="main")
+    with ctx.use(c):
+        t = tui.TUI([], "s")
+        started = []
+        monkeypatch.setattr(t, "_start_turn", lambda text: started.append(text))
+        t._submit("!!echo hi")
+
+    assert started == []
+    assert c.pending_input == []
+
+
+def test_bang_command_while_a_turn_runs_is_queued(monkeypatch):
+    _quiet(monkeypatch)
+    from agent import user_shell
+    monkeypatch.setattr(user_shell, "run_command", _fake_shell_run)
+    monkeypatch.setattr(tasks, "attached", lambda: None)
+    c = ctx.AgentCtx(role="main")
+    with ctx.use(c):
+        t = tui.TUI([], "s")
+        t.turn = _Alive()
+        t._submit("!echo hi")
+
+        assert t.pending_commands == ["!echo hi"], "轮内命令要排队等本轮结束"
+        assert c.pending_input == []
+
+        t.turn = None
+        started = []
+        monkeypatch.setattr(t, "_start_turn", lambda text: started.append(text))
+        t._run_pending_commands()
+
+    assert started == [None]
+    assert len(c.pending_input) == 1

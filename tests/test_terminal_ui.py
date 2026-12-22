@@ -336,3 +336,23 @@ def test_replay_does_not_show_program_messages_as_user(monkeypatch):
     assert "系统 > " in out
     assert "你 > 我自己说的" in out
     assert "你 > " + session.SYSTEM_TAG not in out, "摘要被当成了用户发言"
+
+
+def test_bang_shell_lines_are_stashed_mid_turn_and_read_single_line(monkeypatch):
+    """轮内敲 !/!! 交给下一轮输入循环;空闲读入时不等空行,回车即返回。"""
+    import queue as _queue
+
+    q: _queue.Queue = _queue.Queue()
+    q.put("!echo hi\n")
+    q.put("!!pwd\n")
+    q.put("普通一句\n")
+    monkeypatch.setattr(cli, "_INPUT", q)
+    monkeypatch.setattr(cli, "_STASHED", [])
+
+    assert cli._poll_input() == ["普通一句"]
+    assert cli._STASHED == ["!echo hi", "!!pwd"]
+
+    out = io.StringIO()
+    monkeypatch.setattr(cli, "console", Console(file=out, width=80))
+    assert cli._read_multiline("> ") == "!echo hi"
+    assert cli._read_multiline("> ") == "!!pwd"

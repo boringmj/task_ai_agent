@@ -32,7 +32,7 @@ import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 
-from . import cli, ctx, tasks, ui
+from . import cli, ctx, tasks, ui, user_shell
 from .core import console as core_console
 
 # 老 REPL 的 _IDLE 是"先别等输入,回去看看后台";这里是 prompt_toolkit 的退出结果。
@@ -534,6 +534,11 @@ class TUI:
         raw = (text or "").rstrip()
         if not raw.strip():
             return
+        # `!`/`!!` 本机命令也要排队:它会占终端/跑长命令,不能和正在跑的一轮抢。
+        if user_shell.is_shell_line(raw):
+            self.pending_commands.append(raw)
+            cli.console.print("(!命令已排队,本轮结束后执行)", style="dim")
+            return
         tid = tasks.attached()
         # 接管状态下,**不带头斜杠的话就是说给那个子 agent 的**。
         if tid and not raw.lstrip().startswith("/"):
@@ -567,6 +572,22 @@ class TUI:
             self._submit_mid_turn(raw)
             return
 
+        # 终端本机命令快捷方式:在接管判断之前处理,属于用户自己的终端操作。
+        if user_shell.is_shell_line(raw):
+            try:
+                start_turn = cli._run_shell_shortcut(raw)
+            except KeyboardInterrupt:
+                cli.console.print("(命令已中断)", style="dim")
+                return
+            except Exception as exc:  # noqa: BLE001 - 用户输入不能弄崩 TUI
+                cli.console.print(
+                    f"! 终端命令处理失败:{type(exc).__name__}: {exc}",
+                    style="yellow", markup=False)
+                return
+            if start_turn:
+                self._start_turn(None)
+            return
+
         tid = tasks.attached()
         if tid and not raw.lstrip().startswith("/"):
             cli.console.print(tasks.tell(tid, raw), style="dim")
@@ -592,6 +613,20 @@ class TUI:
     def _run_pending_commands(self) -> None:
         while self.pending_commands and self.turn is None and not self.exit:
             text = self.pending_commands.pop(0)
+            if user_shell.is_shell_line(text):
+                try:
+                    start_turn = cli._run_shell_shortcut(text)
+                except KeyboardInterrupt:
+                    cli.console.print("(命令已中断)", style="dim")
+                    continue
+                except Exception as exc:  # noqa: BLE001
+                    cli.console.print(
+                        f"! 终端命令处理失败:{type(exc).__name__}: {exc}",
+                        style="yellow", markup=False)
+                    continue
+                if start_turn:
+                    self._start_turn(None)
+                continue
             try:
                 handled, should_exit = cli._handle_command(text, self.messages)
             except KeyboardInterrupt:
@@ -767,4 +802,6 @@ def run() -> None:
     cli.console.print(
         "回车提交;跑的时候也可以直接打字,消息会在下一步送达;"
         "Ctrl+C 只打断当前操作,不会退出程序(退出用 /exit)。", style="dim")
+    cli.console.print("本机命令:!命令 在工作区执行并交给 AI;!!命令 仅在本机执行。",
+                      style="dim", markup=False)
     TUI(messages, session_id).run()

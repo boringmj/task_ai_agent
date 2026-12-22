@@ -183,12 +183,13 @@ def test_the_background_wakeup_turn_passes_none(monkeypatch, abort_spy):
 
 
 def test_both_turn_entries_go_through_the_protected_helper(monkeypatch):
-    """**回归护栏**:两条入口都必须走 `_run_turn`,不许再出现裸的 run 调用。
+    """**回归护栏**:每条入口(用户消息 / 后台叫醒 / 终端 `!` 命令)都必须走 `_run_turn`,
+    不许再出现裸的 run 调用。
 
     原来的 bug 就是"用户入口包了 try,后台叫醒入口忘了包" —— 那种遗漏在动态测试里
     很难触发(要真跑起整个 REPL),所以在这里直接盯住源码结构。
     """
     src = inspect.getsource(cli._session_loop)
-    assert src.count("_run_turn(") == 2, "用户入口 + 后台叫醒入口,一个都不能少"
+    assert src.count("_run_turn(") == 3, "用户入口 + 后台叫醒入口 + 终端 ! 命令入口,一个都不能少"
     assert "run(text, messages)" not in src
     assert "run(None, messages)" not in src

@@ -33,6 +33,7 @@ from . import ctx
 from . import memory_history
 from . import session
 from . import tasks
+from . import user_shell
 from .llm import usage_line
 from . import loop
 from .loop import load_system_prompt, run
@@ -317,8 +318,9 @@ def _poll_input(limit: int = 4) -> list[str]:
     不在这里取走的话,用户趁这会儿打的字要等到整轮结束才被看见 —— 表现就是"程序
     卡住了,我说什么都没用"。取到的行由 loop 在下一个安全点追加进对话。
 
-    终端指令不能塞给模型:它们要改对话/会话/模式,只能在输入循环里执行。所以这类行
-    放进 `_STASHED`,等这一轮结束再按原样交给 `_read_multiline`。
+    终端指令 / `!` 本机命令不能塞给模型(前者要改对话/会话/模式,后者要执行本机
+    shell),只能在输入循环里处理。所以这类行放进 `_STASHED`,等这一轮结束再按原样
+    交给 `_read_multiline`。
     """
     out: list[str] = []
     while len(out) < limit:
@@ -331,7 +333,8 @@ def _poll_input(limit: int = 4) -> list[str]:
         text = item.rstrip("\r\n")
         if not text.strip():
             continue
-        if text.lstrip().startswith("/") or text.strip().lower() in _EXIT_WORDS:
+        if (text.lstrip().startswith("/") or user_shell.is_shell_line(text)
+                or text.strip().lower() in _EXIT_WORDS):
             _STASHED.append(text)
             continue
         out.append(text)
@@ -427,8 +430,8 @@ def _read_multiline(prompt: str = "你 > "):
     console.input() 只读单行,没法粘贴多行代码/文本。改为逐行读取,
     用户输入完(或粘贴完)按一个空行结束。空行只作提交信号,不会进消息。
 
-    例外:**第一行本身就是终端指令**(以 / 开头)或裸的 exit/quit 时,回车即执行,
-    不必再敲空行 —— 指令天生是单行的,逼人多按一次回车只会烦人。
+    例外:**第一行本身就是终端指令**(以 / 开头)、本机命令快捷方式(以 ! 开头)或
+    裸的 exit/quit 时,回车即执行,不必再敲空行 —— 它们天生是单行的。
 
     **Ctrl+C 只清空当前输入,永不退出程序。** 交互式(控制台)下退出只有一个入口:
     `/exit`(或裸敲 exit/quit)。只有**非控制台**输入(管道 / 重定向 / 文件)结束时,
@@ -484,6 +487,7 @@ def _read_multiline(prompt: str = "你 > "):
                 break
             lines.append(line.rstrip("\r\n"))
             if len(lines) == 1 and (lines[0].lstrip().startswith("/")
+                                    or user_shell.is_shell_line(lines[0])
                                     or lines[0].strip().lower() in _EXIT_WORDS):
                 break               # 指令:回车即走,连续行提示符都不打
             # 续行提示符用 ASCII 的 "+",别用省略号 —— 那个符号在终端里基本等于
@@ -868,6 +872,26 @@ def _bootstrap_session() -> tuple[list[dict], str]:
     return messages, session_id
 
 
+def _run_shell_shortcut(text: str) -> bool:
+    """执行终端里的 `!`/`!!` 快捷命令,返回是否该马上开一轮主 agent 对话。
+
+    `!` 成功执行后:如果正接管着子 agent,就把结果插给那个子 agent;否则排进主
+    agent 的 pending_input,由调用方起一轮(和 `/pick` 交元素同一个投递机制)。
+    `!!` 只在本机跑,不投递。
+    """
+    outcome = user_shell.handle_line(text)
+    if not outcome.handled or not outcome.submit or outcome.result is None:
+        return False
+    payload = user_shell.format_for_ai(outcome.result)
+    tid = tasks.attached()
+    if tid:
+        console.print(tasks.tell(tid, payload), style="dim")
+        return False
+    ctx.current().pending_input.append(payload)
+    console.print("(命令与输出已交给 AI)", style="dim", markup=False)
+    return True
+
+
 def _handle_command(text: str, messages: list[dict]) -> tuple[bool, bool]:
     """跑一条终端指令。返回 (是否是指令, 是否该退出程序)。
 
@@ -932,6 +956,8 @@ def _session_loop() -> None:
     messages, _session_id = _bootstrap_session()
     console.print("多行输入用空行提交;跑的时候也可以直接打字,消息会在下一步送达;"
                   "Ctrl+C 只打断当前操作,不会退出程序(退出用 /exit)。", style="dim")
+    console.print("本机命令:!命令 在工作区执行并交给 AI;!!命令 仅在本机执行。",
+                  style="dim", markup=False)
 
     # **启动完成,把 Ctrl+C 还给 REPL。** `agent.py` 在导入前把它设成了忽略 —— 那一段
     # 没有任何东西接得住 KeyboardInterrupt(实测:启动后一两秒按 Ctrl+C,进程直接以
@@ -966,6 +992,21 @@ def _session_loop() -> None:
                 break
             text = user_input.rstrip()  # 去掉粘贴时多带的结尾空行,保留行内缩进
             if not text.strip():
+                continue
+            # 终端本机命令快捷方式:!命令 执行并交给 AI,!!命令 仅本机执行。
+            # 在接管判断之前处理 —— 它属于用户自己的终端操作,不该发给子 agent。
+            if user_shell.is_shell_line(text):
+                try:
+                    start_turn = _run_shell_shortcut(text)
+                except KeyboardInterrupt:
+                    console.print("(命令已中断)", style="dim")
+                    continue
+                except Exception as exc:  # noqa: BLE001 - 用户输入不能把会话带崩
+                    console.print(f"! 终端命令处理失败:{type(exc).__name__}: {exc}",
+                                  style="yellow", markup=False)
+                    continue
+                if start_turn:
+                    _run_turn(messages, None)
                 continue
             # 接管状态下,**不带头斜杠的话就是说给那个子 agent 的**(而不是主 agent)。
             # 带斜杠仍然是指令 —— 否则用户被困在里面,连 /subtasks off 都敲不出来。
