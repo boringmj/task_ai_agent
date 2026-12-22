@@ -62,7 +62,7 @@ def _queue_pick_for_ai(result: str, note: str) -> None:
     "/pick",
     "在 agent 已打开的浏览器窗口里手动点选一个元素,可再补一句说明,一起交给 AI。",
     usage="""
-/pick            进入元素选择模式:移动鼠标会高亮元素,点一下选中;Esc 或终端 Ctrl+C 取消。
+/pick            进入元素选择模式:移动鼠标会高亮元素,点一下选中;页面里按 Esc 或终端 Ctrl+C 取消。
                  默认最多等 120 秒(BROWSER_PICK_TIMEOUT 可调)。点选不会触发页面本身的点击/跳转。
                  选中后元素旁会弹出页内编辑框(自动聚焦):
                    · 输入说明后点「发送」或按 Ctrl+Enter:说明和元素信息一起交给 AI;

@@ -907,6 +907,29 @@ def test_pick_brings_page_to_front_before_selecting(fake_pw):
     assert page.brought_to_front == 1
 
 
+def test_pick_does_not_pull_back_multi_tab_and_follows_clicked_page(fake_pw):
+    old = FakePage(url="http://127.0.0.1:8000/one", title="旧页")
+    new = FakePage(url="http://127.0.0.1:8000/two", title="新页")
+    fake_pw.default_contexts = FakeContext([old, new])
+    browser_mod.browser("open", url="http://127.0.0.1:8000/one", allow_private=True)
+    old.brought_to_front = new.brought_to_front = 0
+    old.pick_result = None
+    new.pick_result = _picked_info(selector="button#new")
+
+    out = browser_mod.browser("pick")
+    assert "选择器:button#new" in out
+    assert {"note": False} in old.pick_arm_args, "多标签页时每一页都要注入选择器"
+    assert {"note": False} in new.pick_arm_args
+    assert old.brought_to_front == 0 and new.brought_to_front == 0, \
+        "不能把用户切过去的标签页拉回旧页"
+    assert old.pick_disarmed and new.pick_disarmed
+
+    # 后续 open 跟着刚点选的那一页走
+    browser_mod.browser("open", url="http://127.0.0.1:8000/three", allow_private=True)
+    assert new.goto_calls[-1] == "http://127.0.0.1:8000/three"
+    assert "http://127.0.0.1:8000/three" not in old.goto_calls
+
+
 def test_pick_brief_omits_details_only_for_terminal():
     from agent.commands import browser as pick_cmd
     full = (

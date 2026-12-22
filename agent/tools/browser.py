@@ -1572,8 +1572,10 @@ class _Worker:
             ["当前页面快照(ref 只在当前页面状态有效;页面变化后请重新 snapshot)"],
             state["snapshot"])
 
-    def _disarm_pick(self, frames: list) -> None:
-        for _idx, frame in frames:
+    def _disarm_pick(self, items: list) -> None:
+        for item in items:
+            # 兼容 (idx, frame) 和 (page, idx, frame) 两种元组
+            frame = item[-1] if isinstance(item, tuple) else item
             try:
                 frame.evaluate(_PICK_DISARM_JS)
             except Exception:  # noqa: BLE001 - frame 可能已经关了
@@ -1634,23 +1636,31 @@ class _Worker:
     def _do_pick(self, wait_timeout: float = BROWSER_PICK_TIMEOUT,
                  collect_note: bool = False,
                  note_timeout: float = BROWSER_PICK_NOTE_TIMEOUT):
-        page = self._current_page()
-        # 用户常常刚在终端敲完 /pick,浏览器窗口还压在后面;先激活一下,
-        # 否则鼠标/键盘(Esc)事件根本送不到页面里。
-        try:
-            page.bring_to_front()
-        except Exception:  # noqa: BLE001 - 激活失败不阻挡选择
-            pass
-        frames = self._page_frames(page)
-        armed: list[tuple[int, Any]] = []
-        for idx, frame in enumerate(frames):
+        pages = self._open_pages()
+        if not pages:
+            pages = [self._current_page()]
+        # 多标签页时不能对某一页 bring_to_front —— 那会把用户正在看的新标签页
+        # 强行拉回最早打开的那页。多页就每页都注入,用户在哪页点就算哪页;
+        # 只有单页时才顺手激活窗口(防止键盘/Esc 送不到页面)。
+        if len(pages) == 1:
             try:
-                # 页内编辑框只在主框架画;子框架可能被裁剪,说明交给终端询问兜底。
-                frame.evaluate(_PICK_ARM_JS,
-                               {"note": bool(collect_note) and idx == 0})
-                armed.append((idx, frame))
-            except Exception:  # noqa: BLE001
+                pages[0].bring_to_front()
+            except Exception:  # noqa: BLE001 - 激活失败不阻挡选择
+                pass
+        armed: list[tuple[Any, int, Any]] = []     # (page, 该页内 frame 序号, frame)
+        for page in pages:
+            try:
+                frames = self._page_frames(page)
+            except Exception:  # noqa: BLE001 - 页面已关闭
                 continue
+            for idx, frame in enumerate(frames):
+                try:
+                    # 页内编辑框只在主框架画;子框架可能被裁剪,说明交给终端询问兜底。
+                    frame.evaluate(_PICK_ARM_JS,
+                                   {"note": bool(collect_note) and idx == 0})
+                    armed.append((page, idx, frame))
+                except Exception:  # noqa: BLE001
+                    continue
         if not armed:
             raise RuntimeError("没有可注入元素选择器的页面(页面可能已关闭)。")
         deadline = time.monotonic() + max(0.1, wait_timeout)
@@ -1662,24 +1672,29 @@ class _Worker:
                 if time.monotonic() > deadline:
                     raise TimeoutError(
                         f"等待用户在浏览器里选择元素超过 {int(wait_timeout)} 秒,已取消。")
-                for idx, frame in armed:
+                for page, idx, frame in armed:
                     try:
                         res = frame.evaluate(_PICK_POLL_JS)
                     except Exception:  # noqa: BLE001 - 页面在导航/关闭
                         res = None
                     if not isinstance(res, dict):
                         continue
-                    selected = (idx, frame, res)
+                    selected = (page, idx, frame, res)
                     break
                 if selected is not None:
                     break
-                if page.is_closed():
+                alive = [p for p, _i, _f in armed if not p.is_closed()]
+                if not alive:
                     raise RuntimeError("页面已关闭,元素选择被取消。")
                 try:
-                    page.wait_for_timeout(100)
+                    alive[0].wait_for_timeout(100)
                 except Exception:  # noqa: BLE001
                     time.sleep(0.1)
-            idx, sel_frame, res = selected
+            sel_page, idx, sel_frame, res = selected
+            if sel_page is not self._page:
+                # 用户自己切/开了别的标签页:后续动作也跟着这一页走
+                self._page = sel_page
+                self._ref_frames.clear()
             if res.get("cancelled"):
                 if collect_note:
                     return "用户取消了元素选择,没有交给 AI。", None
@@ -1689,10 +1704,10 @@ class _Worker:
                 self._touch_url()
                 label = "主框架" if idx == 0 else f"子框架 f{idx}"
                 return self._format_picked(res, label)
-            # /pick:主框架已在页内弹编辑框,等用户发送/取消;其他框架先收掉,
+            # /pick:主框架已在页内弹编辑框,等用户发送/取消;其他页面/框架先收掉,
             # 免得用户在别处点击又选出一个元素。
-            self._disarm_pick([(i, f) for i, f in armed if i != idx])
-            armed = [(idx, sel_frame)]
+            self._disarm_pick([a for a in armed if a[2] is not sel_frame])
+            armed = [(sel_page, idx, sel_frame)]
             note: str | None
             if idx != 0:
                 note = None      # 子框架没有页内编辑框:让命令层回退终端询问
@@ -1708,7 +1723,7 @@ class _Worker:
                     try:
                         out = sel_frame.evaluate(_PICK_NOTE_POLL_JS)
                     except Exception:  # noqa: BLE001
-                        if page.is_closed():
+                        if sel_page.is_closed():
                             raise RuntimeError("页面已关闭,元素选择被取消。")
                         out = {"done": True, "cancelled": True}
                     if not isinstance(out, dict):
@@ -1719,7 +1734,7 @@ class _Worker:
                         note = str(out.get("note") or "")
                         break
                     try:
-                        page.wait_for_timeout(100)
+                        sel_page.wait_for_timeout(100)
                     except Exception:  # noqa: BLE001
                         time.sleep(0.1)
                 self._disarm_pick(armed)
@@ -2399,11 +2414,12 @@ def browser(action: str, url: str = "", ref: str = "", value: str = "",
                 if in_page_note:
                     ctx.out().print(
                         "请在浏览器窗口中点击要选择的元素;选中后可在页面里补充说明"
-                        "(Ctrl+Enter 发送;Esc 或顶部「取消」取消)...", style="dim")
+                        "(Ctrl+Enter 发送;页面按 Esc 或点顶部「取消」取消;"
+                        "终端可按 Ctrl+C)...", style="dim")
                 else:
                     ctx.out().print(
                         "请在浏览器窗口中点击要选择的元素"
-                        "(按 Esc 或点页面顶部「取消」)...", style="dim")
+                        "(页面按 Esc 或点顶部「取消」;终端可按 Ctrl+C)...", style="dim")
             except Exception:  # noqa: BLE001
                 pass
             if in_page_note:
