@@ -929,3 +929,84 @@ def test_pick_times_out(fake_pw, monkeypatch):
 def test_prompt_mentions_pick_action():
     from agent import prompts
     assert "`pick`" in prompts.load("system")
+
+
+def test_pick_command_requires_open_browser(monkeypatch):
+    me = ctx.AgentCtx(role="main")
+    with ctx.use(me):
+        out = dispatch_command("/pick", Context(messages=[]))
+    assert "浏览器还没有打开" in out
+    assert me.pending_input == []
+
+
+def test_pick_command_selection_queues_system_message_for_ai(fake_pw):
+    page = FakePage(url="http://127.0.0.1:8000/debug", title="调试页")
+    fake_pw.default_contexts = FakeContext([page])
+    me = ctx.AgentCtx(role="main")
+    with ctx.use(me):
+        browser_mod.browser("open", url="http://127.0.0.1:8000/debug",
+                            allow_private=True)
+        page.pick_result = _picked_info()
+        out = dispatch_command("/pick", Context(messages=[]))
+    assert "选择器:main > button#save" in out
+    assert len(me.pending_input) == 1
+    msg = me.pending_input[0]
+    assert msg.startswith(session.SYSTEM_TAG)
+    assert "/pick" in msg and "点选了一个元素" in msg
+    assert "选择器:main > button#save" in msg
+    assert page.pick_disarmed is True
+
+
+def test_pick_command_escape_does_not_feed_ai(fake_pw):
+    page = FakePage(url="http://127.0.0.1:8000/")
+    fake_pw.default_contexts = FakeContext([page])
+    me = ctx.AgentCtx(role="main")
+    with ctx.use(me):
+        browser_mod.browser("open", url="http://127.0.0.1:8000/", allow_private=True)
+        page.pick_result = {"cancelled": True}
+        out = dispatch_command("/pick", Context(messages=[]))
+    assert "取消了元素选择" in out
+    assert me.pending_input == []
+
+
+def test_pick_command_timeout_and_args(fake_pw, monkeypatch):
+    page = FakePage(url="http://127.0.0.1:8000/")
+    fake_pw.default_contexts = FakeContext([page])
+    monkeypatch.setattr(browser_mod, "BROWSER_PICK_TIMEOUT", 0.15)
+    me = ctx.AgentCtx(role="main")
+    with ctx.use(me):
+        browser_mod.browser("open", url="http://127.0.0.1:8000/", allow_private=True)
+        out = dispatch_command("/pick extra", Context(messages=[]))
+        assert "用法:/pick" in out
+        out = dispatch_command("/pick", Context(messages=[]))
+    assert "元素选择超时" in out
+    assert me.pending_input == []
+    assert page.pick_disarmed is True
+
+
+def test_pick_command_is_listed_with_hint():
+    from agent.commands import lookup
+    entry = lookup("/pick")
+    assert entry is not None
+    assert entry[0] == "/pick"
+    assert entry[2], "给模型的 hint 不能为空"
+    assert "pick" in entry[4]
+
+
+def test_wait_future_cancels_worker_on_keyboard_interrupt():
+    import _thread
+    import threading
+    import time
+    from concurrent.futures import Future
+
+    fut: Future = Future()
+    me = ctx.AgentCtx(role="main")
+    called = []
+    threading.Thread(
+        target=lambda: (time.sleep(0.15), _thread.interrupt_main()),
+        daemon=True).start()
+    with ctx.use(me):
+        with pytest.raises(KeyboardInterrupt):
+            browser_mod._wait_future(fut, me, timeout=5,
+                                     on_cancel=lambda: called.append(1))
+    assert called == [1]

@@ -1752,6 +1752,19 @@ def _get_worker(sid: str) -> _Worker:
     return worker
 
 
+def has_open_browser() -> bool:
+    """当前会话是否已经有一个活着的浏览器线程/窗口(给用户 /pick 指令判断)。"""
+    try:
+        from .. import ops as _ops
+        sid = _ops.session_id()
+    except Exception:  # noqa: BLE001
+        return False
+    with _workers_lock:
+        worker = _workers.get(sid)
+        return bool(worker is not None and not worker.dead
+                    and worker._thread.is_alive())
+
+
 def close_all() -> None:
     """优雅关闭当前浏览器窗口(退出程序 / 切会话时调)。profile 保留。"""
     with _workers_lock:
@@ -1813,6 +1826,15 @@ def _wait_future(fut, me, timeout: float = 60.0, on_cancel=None) -> Any:
                     break
                 continue
         return fut.result()
+    except KeyboardInterrupt:
+        # 直接在主线程调(如 /pick 指令)时,Ctrl+C 会在这里落地而不是走取消事件;
+        # 也通知浏览器线程停下并清理选择器,别让它继续等到超时。
+        if callable(on_cancel):
+            try:
+                on_cancel()
+            except Exception:  # noqa: BLE001
+                pass
+        raise
     finally:
         me.cancel = None
 

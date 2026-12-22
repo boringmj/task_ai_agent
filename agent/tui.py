@@ -495,7 +495,7 @@ class TUI:
         if not pending:
             return False
         cli.console.print()
-        cli.console.print("(后台任务有结果,主 agent 主动处理)", style="dim")
+        cli.console.print("(有系统消息/后台结果待处理,主 agent 主动处理)", style="dim")
         self._start_turn(None)
         return True
 

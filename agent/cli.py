@@ -208,7 +208,13 @@ _IDLE_POLL = 0.4
 
 
 def _has_pending_work() -> bool:
-    """有没有"不用等用户、现在就能处理"的事(子 agent 或后台命令出结果了)。"""
+    """有没有"不用等用户、现在就能处理"的事(子 agent/后台命令/系统待处理消息)。"""
+    try:
+        # /pick 等指令留下的系统消息:不用等用户再敲一句话,直接起一轮送进去
+        if ctx.current().pending_input:
+            return True
+    except Exception:  # noqa: BLE001 - 判断失败不该拦住读输入
+        pass
     try:
         if tasks.needs_attention():
             return True
@@ -912,7 +918,7 @@ def _session_loop() -> None:
                 # 提示符后面可能已经有用户打了一半的字 —— 先换行,让这一块自成一段,
                 # 免得我们的输出和他的输入糊在同一行上。
                 console.print()
-                console.print("(后台任务有结果,主 agent 主动处理)", style="dim")
+                console.print("(有系统消息/后台结果待处理,主 agent 主动处理)", style="dim")
                 # **这条分支必须和用户发起的那条走同一个受保护的入口** ——
                 # 原来它裸着:在这里按 Ctrl+C 会一路穿到最外层兜底,直接退出程序。
                 _run_turn(messages, None)
