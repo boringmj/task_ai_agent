@@ -152,7 +152,8 @@
 - **下载**:点会触发下载的链接/按钮用 `download(ref)`(同样要 `confirm=true`),不要用 `click`。
   默认存到会话临时区 `.tmp/<会话>/main/browser-downloads/(不污染工作区、不进快照);
   要存进工作区才传 `dest`,已存在需 `overwrite=true`。下载文件不可信,不要直接执行。
-- `read` 取渲染后的正文(适合长文章);`snapshot` 看结构与可操作元素;`screenshot` 只在需要
+- `read` 取**整页**渲染后的正文(适合长文章;与当前滚动位置无关,提取不全时会注明并退回
+  含导航的整页文本);`snapshot` 看结构与可操作元素;`screenshot` 只在需要
   看布局或核实结果时用(每张图也耗上下文);`tabs` 列标签页、`switch(tab)` 切换、
   `close_tab(tab)` 关闭某个标签页(省略 tab 关当前页;只剩一个页时请用 `close` 关整个窗口)。
   **不要用 `press Control+w` 关标签页** —— 浏览器级快捷键不一定生效;关闭标签页用 `close_tab`。

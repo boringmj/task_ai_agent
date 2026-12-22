@@ -337,6 +337,108 @@ def _binary_note(f: _Fetched) -> str:
             f"要看它请用 download 下到工作区。)")
 
 
+_HEADING_RE = re.compile(r"(?is)<h([1-3])\b[^>]*>(.*?)</h\1\s*>")
+_CHROME_TAGS = {"script", "style", "noscript", "template", "svg",
+                "nav", "aside", "footer"}
+_CHROME_ROLES = {"navigation", "banner", "contentinfo",
+                 "complementary", "search", "dialog"}
+
+
+def _norm_heading(value: str) -> str:
+    """归一化标题文字:合并空白,去掉标题旁常见的 ¶ / # 等锚点符号。"""
+    return " ".join(str(value).split()).strip(" ¶#*")
+
+
+def _heading_in_chrome(el) -> bool:
+    """标题是否位于导航/侧栏/页脚等页面外壳里(不算正文标题)。"""
+    in_content = any(
+        (a.tag or "").lower() in ("article", "main")
+        or (a.get("role") or "").strip().lower() == "main"
+        for a in el.iterancestors()
+    )
+    for anc in el.iterancestors():
+        tag = (anc.tag or "").lower() if isinstance(anc.tag, str) else ""
+        if tag in _CHROME_TAGS:
+            return True
+        if tag == "header" and not in_content:
+            return True
+        if (anc.get("role") or "").strip().lower() in _CHROME_ROLES:
+            return True
+        if anc.get("hidden") is not None:
+            return True
+        if (anc.get("aria-hidden") or "").strip().lower() == "true":
+            return True
+    return False
+
+
+def _page_headings(html_text: str, limit: int = 20) -> list[str]:
+    """取出正文区域 h1~h3 的可见文字,用来核对正文提取有没有漏掉大块内容。
+
+    优先只在 ``role="main"`` / ``<main>`` 里找,并排除导航、侧栏、页脚、隐藏元素 ——
+    否则像 Sphinx 文档页那样侧栏的「当前页」「导航」也会被算成标题,导致误判。
+    """
+    try:
+        from lxml import html as lxml_html
+    except Exception:                       # noqa: BLE001 - 没 lxml 时退回正则
+        lxml_html = None
+    if lxml_html is not None:
+        try:
+            doc = lxml_html.fromstring(html_text)
+        except Exception:                   # noqa: BLE001 - 解析不了就退回正则
+            doc = None
+        if doc is not None:
+            roots = [el for el in doc.xpath("//*[@role]")
+                     if (el.get("role") or "").strip().lower() == "main"]
+            if not roots:
+                roots = doc.xpath("//main")
+            if not roots:
+                roots = [doc]
+            headings: list[str] = []
+            for root in roots:
+                for el in root.xpath(".//h1|.//h2|.//h3"):
+                    if _heading_in_chrome(el):
+                        continue
+                    text = _norm_heading(el.text_content())
+                    if len(text) >= 2:
+                        headings.append(text[:120])
+                        if len(headings) >= limit:
+                            return headings
+            return headings
+
+    cleaned = _DROP_RE.sub(" ", html_text)
+    headings = []
+    for matched in _HEADING_RE.finditer(cleaned):
+        inner = _TAG_RE.sub(" ", matched.group(2))
+        text = _norm_heading(html_lib.unescape(inner))
+        if len(text) >= 2:
+            headings.append(text[:120])
+            if len(headings) >= limit:
+                break
+    return headings
+
+
+def _extraction_looks_incomplete(html_text: str, extracted: str) -> bool:
+    """trafilatura 偶尔只抠出页面里的一小块表格/列表,把标题和主体都丢了。
+
+    这种「成功但残缺」的结果比失败更危险 —— 没有说明时模型会以为全文就这些。
+    两个判据:页面上多个标题在提取结果里大半找不到;或结果整段只有 Markdown
+    表格行(文档站的 API 表最常出现),而整页文本明显更多。
+    """
+    headings = _page_headings(html_text)
+    if len(headings) >= 2:
+        flat = " ".join(extracted.split()).casefold()
+        hits = sum(1 for h in headings if h.casefold() in flat)
+        if hits <= len(headings) // 3:
+            return True
+    lines = [line for line in extracted.splitlines() if line.strip()]
+    if len(lines) >= 4 and all(line.lstrip().startswith("|") for line in lines):
+        _, rough = _html_to_text(html_text)
+        rough_len, extracted_len = len(rough.strip()), len(extracted.strip())
+        if rough_len > max(extracted_len * 1.5, extracted_len + 500):
+            return True
+    return False
+
+
 def _reader_extract(raw: bytes, url: str, charset: str | None = None) -> tuple[dict, str, str]:
     """从 HTML 里提取正文。返回 (元数据, 正文 Markdown, 说明)。
 
@@ -380,11 +482,11 @@ def _reader_extract(raw: bytes, url: str, charset: str | None = None) -> tuple[d
         except Exception:                 # noqa: BLE001 - 交给下面的兜底
             text = ""
 
-    if text.strip():
+    if text.strip() and not _extraction_looks_incomplete(html_text, text):
         return meta, text, ""
 
-    # 兜底:论坛、纯表格页、极短页面常常提取不出正文。退回整页文本,
-    # 并在说明里讲清楚 —— 模型才知道下面混着导航和页脚。
+    # 兜底:论坛、纯表格页、极短页面常常提取不出正文;也可能只抠出一小块表格
+    # 把主体丢了。退回整页文本,并在说明里讲清楚 —— 模型才知道下面混着导航和页脚。
     title, fallback = _html_to_text(html_text)
     if title:
         meta.setdefault("title", _one_line(title, 300))
@@ -392,6 +494,8 @@ def _reader_extract(raw: bytes, url: str, charset: str | None = None) -> tuple[d
         note = ("trafilatura 导入失败,以下为整页文本"
                 if _trafilatura_error else
                 "未安装 trafilatura,以下为整页文本")
+    elif text.strip():
+        note = "正文提取疑似不完整(只拿到部分内容),以下为整页文本(含导航等噪音)"
     else:
         note = "没能识别出正文,以下为整页文本(含导航等噪音)"
     return meta, fallback, note

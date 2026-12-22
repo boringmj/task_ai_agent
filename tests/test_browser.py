@@ -518,6 +518,24 @@ def test_read_returns_rendered_text_inside_external_boundary(fake_pw, monkeypatc
     assert "--- 外部资料结束 ---" in out
 
 
+def test_read_surfaces_incomplete_extraction_note(fake_pw, monkeypatch):
+    """阅读模式只抠出一部分时,浏览器 read 必须把说明带给 AI。"""
+    page = FakePage(url="http://127.0.0.1:8000/docs", title="文档")
+    page.html = "<html><body>渲染后的完整内容</body></html>"
+    fake_pw.default_contexts = FakeContext([page])
+
+    from agent.tools import net
+    monkeypatch.setattr(net, "_reader_extract",
+                        lambda raw, url, charset=None: (
+                            {"title": "文档"}, "整页文本",
+                            "正文提取疑似不完整(只拿到部分内容),以下为整页文本(含导航等噪音)"))
+    browser_mod.browser("open", url="http://127.0.0.1:8000/docs",
+                        allow_private=True)
+    out = browser_mod.browser("read")
+    assert "正文提取:正文提取疑似不完整" in out
+    assert "整页文本" in out
+
+
 def test_screenshot_adds_pending_image(fake_pw):
     page = FakePage(url="http://127.0.0.1:8000/", title="带图的页")
     fake_pw.default_contexts = FakeContext([page])

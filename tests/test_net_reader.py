@@ -205,6 +205,91 @@ def test_an_unknown_charset_falls_back_to_detection_or_utf8():
     assert "中文" in text
 
 
+def _fake_partial_engine():
+    """模拟 trafilatura 只抠出一张表格、把标题和正文都丢掉的情况。"""
+    class _Doc:
+        title = "下拉菜单 Dropdown"
+        author = ""
+        date = ""
+        sitename = "naiveui.com"
+
+    class _Engine:
+        def extract_metadata(self, html_text, default_url=""):
+            return _Doc()
+
+        def extract(self, html_text, **kwargs):
+            return ("| animated | `boolean` | `true` | 弹出弹窗时使用动画 |  |\n"
+                    "| size | `'small'|'medium'` | `'medium'` | 下拉菜单的尺寸大小 |  |\n"
+                    "| options | `Array` | `[]` | 下拉菜单传入的 options |  |\n"
+                    "| on-select | `void` | `undefined` | select 选中时触发的回调函数 |  |")
+
+    return _Engine()
+
+
+def test_incomplete_extraction_falls_back_to_full_text_with_a_note(monkeypatch):
+    """trafilatura 只拿到一小块表格时必须退回整页文本 —— 不能假装提取成功。"""
+    page = """<html><body>
+    <nav>首页 文档 组件</nav>
+    <div class="doc">
+      <h1>下拉菜单 Dropdown</h1>
+      <p>当你想触发一些操作的时候。</p>
+      <h2>演示</h2>
+      <p>下拉菜单的基础用法。</p>
+      <h3>Dropdown Props</h3>
+      <table><tr><td>animated</td><td>boolean</td></tr></table>
+    </div>
+    </body></html>"""
+    monkeypatch.setattr(net, "_load_trafilatura", _fake_partial_engine)
+
+    meta, text, note = net._reader_extract(page.encode("utf-8"),
+                                           "https://www.naiveui.com/zh-CN/components/dropdown")
+
+    assert "疑似不完整" in note
+    assert "当你想触发一些操作的时候" in text, "主体正文被漏掉了"
+    assert "Dropdown Props" in text
+    assert meta["title"] == "下拉菜单 Dropdown"
+
+
+def test_fetch_url_reports_incomplete_extraction_instead_of_claiming_success(monkeypatch):
+    """fetch_url 的头部也不能写「已提取正文」—— 模型要知道拿到的是带噪音的整页文本。"""
+    _stub(monkeypatch, _ARTICLE.encode("utf-8"))
+    monkeypatch.setattr(net, "_load_trafilatura", _fake_partial_engine)
+
+    out = net.fetch_url("https://example.com/post")
+
+    assert "已提取正文" not in out
+    assert "疑似不完整" in out
+    assert "这是文章的第一段" in out
+
+
+def test_complete_extraction_is_not_flagged_as_incomplete():
+    """标题都在提取结果里时不能误判,否则会把正常文章退化成整页噪音。"""
+    html = ("<html><body><h1>异步页面是怎么加载的</h1>"
+            "<h2>一个小标题</h2><p>正文内容。</p></body></html>")
+    extracted = "## 异步页面是怎么加载的\n\n正文内容。\n\n## 一个小标题\n\n更多内容。"
+    assert not net._extraction_looks_incomplete(html, extracted)
+
+
+def test_site_chrome_headings_are_not_counted_as_article_headings():
+    """站点页头、导航栏、侧栏里的标题不是正文标题,漏掉它们不能误判为提取不全。"""
+    html = """<html><body>
+    <header><h1>站点名</h1><h2>栏目</h2></header>
+    <nav role="navigation"><h3>当前页</h3><h3>导航</h3></nav>
+    <div role="main"><h1>Python 教程<a class="headerlink">¶</a></h1>
+      <p>正文内容。</p></div>
+    <aside><h2>相关推荐</h2></aside>
+    </body></html>"""
+    assert net._page_headings(html) == ["Python 教程"]
+    assert not net._extraction_looks_incomplete(html, "# Python 教程\n\n正文内容。")
+
+
+def test_a_genuine_table_only_result_is_not_flagged_without_more_page_text():
+    """整页本来就只是一张表时,提取成表格不是残缺。"""
+    html = "<html><body><table><tr><td>a</td><td>b</td></tr></table></body></html>"
+    extracted = "| a | b |\n| c | d |\n| e | f |\n| g | h |"
+    assert not net._extraction_looks_incomplete(html, extracted)
+
+
 def test_the_tool_description_explains_the_official_path_and_the_async_caveat():
     """**这条是产品要求**:模型要知道默认走官方、失败会回退,以及异步页面可能拿不到。"""
     from agent.tools.registry import TOOLS
