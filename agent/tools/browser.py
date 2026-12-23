@@ -488,8 +488,9 @@ _PICK_ARM_JS = r"""
     state.result = {cancelled: true};
     state.ready = true;
     state.phase = 'done';
-    try { bar.style.display = 'none'; } catch (e) {}
-    try { if (editorHost) editorHost.style.display = 'none'; } catch (e) {}
+    // 立刻清理全部选择器 UI(高亮框/标签/顶部条/编辑框)和监听:只隐藏编辑框会留下
+    // 一个不再响应 hover 的预览框。state 本身保留给 Python 轮询结果。
+    try { if (state.cleanup) state.cleanup(); } catch (e) {}
   };
   cancelBtn.addEventListener('click', (ev) => {
     ev.preventDefault();
@@ -736,8 +737,7 @@ _PICK_ARM_JS = r"""
         if (state.phase !== 'editing') return;
         state.result.note = note;
         state.phase = 'done';
-        try { editorHost.style.display = 'none'; } catch (e) {}
-        try { bar.style.display = 'none'; } catch (e) {}
+        try { if (state.cleanup) state.cleanup(); } catch (e) {}
       };
       cancel.addEventListener('click', (ev) => {
         ev.preventDefault();
@@ -905,6 +905,11 @@ _PICK_NOTE_POLL_JS = r"""
   if (s.result.cancelled) return {done: true, cancelled: true};
   if (s.phase === 'done') {
     return {done: true, cancelled: false, note: String(s.result.note || '')};
+  }
+  // 兜底:编辑框/高亮框应该都在。如果页面上的选择器 UI 已经全没了(被清理/页面重排),
+  // 却还没标记 done,按取消收尾 —— 不能让 Python 侧无限等一个已经不存在的框。
+  if (!document.querySelector('[data-agent-picker-ui]')) {
+    return {done: true, cancelled: true};
   }
   return {done: false};
 }
@@ -1291,8 +1296,11 @@ class _Worker:
         self.last_ref_name = ""
         self.last_download_path = ""
         self.last_tab: int | None = None
-        # 可取消的长时间动作(目前的 pick)会轮询这个旗子
+        # 可取消的长时间动作(目前的 pick)会轮询当前动作的取消旗子。
+        # 每个动作在 submit 时各建一个,避免「取消发生在动作开始前,被清掉」或
+        # 「取消旧动作时误伤还没开始的同一条命令」。
         self._cmd_cancel = threading.Event()
+        self._last_cancel: threading.Event | None = None
         self._thread = threading.Thread(
             target=self._thread_main, name=f"browser-{_sid_seg(sid)}", daemon=True)
         self._thread.start()
@@ -1319,7 +1327,8 @@ class _Worker:
             item = self._q.get()
             if item is None:
                 break
-            method, kwargs, fut = item
+            method, kwargs, fut, cancel_ev = item
+            self._cmd_cancel = cancel_ev
             try:
                 result = self._run(method, kwargs)
                 fut.set_result(result)
@@ -1361,7 +1370,9 @@ class _Worker:
         """投一个动作到浏览器线程,返回 Future(调用方自己轮询等待/看取消)。"""
         from concurrent.futures import Future
         fut: "Future[Any]" = Future()
-        self._q.put((method, kwargs, fut))
+        cancel_ev = threading.Event()
+        self._last_cancel = cancel_ev
+        self._q.put((method, kwargs, fut, cancel_ev))
         return fut
 
     def stop(self, timeout: float = 5.0) -> None:
@@ -1369,8 +1380,13 @@ class _Worker:
         self._thread.join(timeout=timeout)
 
     def cancel_current(self) -> None:
-        """工具线程取消等待(比如 pick 正在等用户点击)。"""
+        """工具线程取消等待(比如 pick 正在等用户点击/填说明)。"""
+        # 当前正在跑的动作事件 + 最近提交的动作事件都置位:前者覆盖一般取消,
+        # 后者覆盖「刚 submit 还没被线程取走就取消」的窗口。
         self._cmd_cancel.set()
+        ev = self._last_cancel
+        if ev is not None and ev is not self._cmd_cancel:
+            ev.set()
 
     def _run(self, method: str, kwargs: dict) -> Any:
         fn = getattr(self, f"_do_{method}", None)
@@ -1379,7 +1395,6 @@ class _Worker:
         self.last_ref_name = ""
         self.last_download_path = ""
         self.last_tab = None
-        self._cmd_cancel.clear()
         try:
             return fn(**kwargs)
         except BaseException as exc:
@@ -1685,8 +1700,10 @@ class _Worker:
             pages = [self._current_page()]
         # 多标签页时不能对某一页 bring_to_front —— 那会把用户正在看的新标签页
         # 强行拉回最早打开的那页。多页就每页都注入,用户在哪页点就算哪页;
-        # 只有单页时才顺手激活窗口(防止键盘/Esc 送不到页面)。
-        if len(pages) == 1:
+        # 只有确实单页时才顺手激活窗口(防止键盘/Esc 送不到页面)。
+        # CDP 说还有 page target 但 Playwright 还没同步时,同样不能拉回旧页。
+        hidden_pages = self._page_target_count() > len(pages)
+        if len(pages) == 1 and not hidden_pages:
             try:
                 pages[0].bring_to_front()
             except Exception:  # noqa: BLE001 - 激活失败不阻挡选择
@@ -1730,10 +1747,9 @@ class _Worker:
                 alive = [p for p, _i, _f in armed if not p.is_closed()]
                 if not alive:
                     raise RuntimeError("页面已关闭,元素选择被取消。")
-                try:
-                    alive[0].wait_for_timeout(100)
-                except Exception:  # noqa: BLE001
-                    time.sleep(0.1)
+                # 用本地 sleep 而不是 page.wait_for_timeout:后者要走 Playwright
+                # 的事件循环,页面忙/后台节流时会拖慢取消和轮询的响应。
+                time.sleep(0.1)
             sel_page, idx, sel_frame, res = selected
             if sel_page is not self._page:
                 # 用户自己切/开了别的标签页:后续动作也跟着这一页走
@@ -1777,10 +1793,7 @@ class _Worker:
                             return "用户取消了元素发送,没有交给 AI。", None
                         note = str(out.get("note") or "")
                         break
-                    try:
-                        sel_page.wait_for_timeout(100)
-                    except Exception:  # noqa: BLE001
-                        time.sleep(0.1)
+                    time.sleep(0.1)
                 self._disarm_pick(armed)
             self._touch_url()
             label = "主框架" if idx == 0 else f"子框架 f{idx}"
@@ -1886,10 +1899,8 @@ class _Worker:
         new = self._page_state(page)
         return _wrap_external([f"已后退到:{new['url']}"], _diff_snapshots(old, new))
 
-    def _open_pages(self) -> list:
-        # Playwright 同步 API 的 page 事件要等一次页面调用才落到 context.pages。
-        # 不先碰一下当前页的话,用户刚手动打开的新标签页还不在列表里,会误判成
-        # 只有旧页 —— 把窗口拉回旧页,而且只给旧页注入选择器。
+    def _pump_pages(self) -> list:
+        """触发一次 Playwright 协议往返,把已经发生的 page 事件同步进 Python。"""
         page = self._page
         if page is not None:
             try:
@@ -1900,6 +1911,44 @@ class _Worker:
             return [p for p in (self._context.pages or []) if not p.is_closed()]
         except Exception:  # noqa: BLE001
             return []
+
+    def _page_target_count(self) -> int:
+        """浏览器里实际有多少个 page target(含 Playwright 还没同步进来的)。
+
+        用户手动新建的标签页有时先出现在 Chrome 的 target 列表里,过一会儿才变成
+        Playwright 的 Page;只用 context.pages 会漏掉它。
+        """
+        page = self._page
+        if page is None:
+            return 0
+        cdp = None
+        try:
+            cdp = self._context.new_cdp_session(page)
+            infos = cdp.send("Target.getTargets").get("targetInfos", [])
+            return sum(1 for t in infos
+                       if isinstance(t, dict) and t.get("type") == "page")
+        except Exception:  # noqa: BLE001 - 不支持 CDP/页面已关就退回普通枚举
+            return 0
+        finally:
+            if cdp is not None:
+                try:
+                    cdp.detach()
+                except Exception:  # noqa: BLE001
+                    pass
+
+    def _open_pages(self) -> list:
+        # Playwright 同步 API 的 page 事件要等一次页面调用才落到 context.pages。
+        # 不先碰一下当前页的话,用户刚手动打开的新标签页还不在列表里,会误判成
+        # 只有旧页 —— 把窗口拉回旧页,而且只给旧页注入选择器。
+        pages = self._pump_pages()
+        expected = self._page_target_count()
+        if expected > len(pages):
+            # 新标签页的 page 事件还没同步过来:给一小段等待,别立刻当成单页。
+            deadline = time.monotonic() + 1.5
+            while len(pages) < expected and time.monotonic() < deadline:
+                time.sleep(0.1)
+                pages = self._pump_pages()
+        return pages
 
     def _do_tabs(self) -> str:
         pages = self._open_pages()
@@ -2217,9 +2266,19 @@ def _run_action(action: str, sid: str, timeout: float = 60.0, **kwargs) -> str:
     me = ctx.current()
     worker = _get_worker(sid)
     method = action
-    fut = worker.submit(method, kwargs)
-    return _wait_future(fut, me, timeout=timeout,
-                        on_cancel=getattr(worker, "cancel_current", None))
+    on_cancel = getattr(worker, "cancel_current", None)
+    try:
+        fut = worker.submit(method, kwargs)
+        return _wait_future(fut, me, timeout=timeout, on_cancel=on_cancel)
+    except KeyboardInterrupt:
+        # 兜住 _wait_future 的 try 范围之外(例如 submit 之后、进入等待之前)落地
+        # 的 Ctrl+C:否则动作会继续留在浏览器线程里,下一次 /pick 被它堵住。
+        if callable(on_cancel):
+            try:
+                on_cancel()
+            except Exception:  # noqa: BLE001
+                pass
+        raise
 
 
 # ============================== 工具入口 ==============================

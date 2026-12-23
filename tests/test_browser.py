@@ -913,6 +913,10 @@ def test_pick_script_waits_until_the_click_is_swallowed():
     assert "Ctrl+Enter" in arm and "placeEditor" in arm
     assert "发送" in arm and "取消" in arm
     assert "s.phase === 'done'" in browser_mod._PICK_NOTE_POLL_JS
+    assert "data-agent-picker-ui" in browser_mod._PICK_NOTE_POLL_JS,         "UI 已被清理时要兜底按取消收尾,不能永远返回 done=false"
+    # 取消/发送后要立刻清理高亮框和监听,不能只隐藏编辑框留下死预览
+    assert "if (state.cleanup) state.cleanup()" in arm
+    assert "editorHost.style.display = 'none'" not in arm.split("const finishNote")[1].split("};")[0]
 
 
 def test_pick_brings_page_to_front_before_selecting(fake_pw):
@@ -1384,3 +1388,61 @@ def test_playwright_driver_spawn_is_isolated_from_terminal_ctrl_c(monkeypatch):
     other = seen[-1][1]
     assert "creationflags" not in other and "start_new_session" not in other, \
         "只隔离 Playwright 驱动,其他子进程原样透传"
+
+
+def test_worker_cancel_token_applies_even_before_action_starts():
+    """取消旗子按动作独立:动作还没被线程取走时取消,也不能被下一次开始清掉。"""
+    import queue
+    import threading
+    w = object.__new__(browser_mod._Worker)
+    w._q = queue.Queue()
+    w._cmd_cancel = threading.Event()
+    w._last_cancel = None
+    fut = w.submit("pick", {"wait_timeout": 1})
+    w.cancel_current()
+    method, kwargs, fut2, cancel_ev = w._q.get_nowait()
+    assert method == "pick" and fut2 is fut
+    assert cancel_ev.is_set(), "动作还没开始就取消,旗子必须保持"
+    # 下一个动作有自己的旗子,不被上一次的取消污染
+    fut3 = w.submit("snapshot", {})
+    _, _, _, cancel2 = w._q.get_nowait()
+    assert cancel2 is not cancel_ev and not cancel2.is_set()
+    assert fut3 is not None
+
+
+def test_open_pages_waits_for_new_tab_to_sync_in(fake_pw):
+    """CDP 已经看到新 page target、按 context.pages 还没有时,要短暂等它同步进来。"""
+    old = FakePage(url="http://127.0.0.1:8000/one", title="旧页")
+    new = FakePage(url="http://127.0.0.1:8000/two", title="新页")
+    context = FakeContext([old])
+    fake_pw.default_contexts = context
+    browser_mod.browser("open", url="http://127.0.0.1:8000/one", allow_private=True)
+
+    class _CDP:
+        def send(self, method, params=None):
+            assert method == "Target.getTargets"
+            return {"targetInfos": [
+                {"type": "page", "url": "http://127.0.0.1:8000/one"},
+                {"type": "page", "url": "http://127.0.0.1:8000/two"},
+            ]}
+
+        def detach(self):
+            pass
+
+    context.new_cdp_session = lambda page: _CDP()
+    synced = []
+
+    def title_sync():
+        if not synced:
+            context.pages.append(new)
+            synced.append(1)
+        return "旧页"
+
+    old.title = title_sync
+    new.pick_result = _picked_info(selector="button#second")
+    old.pick_result = None
+
+    out = browser_mod.browser("pick")
+    assert "选择器:button#second" in out
+    assert old.brought_to_front == 0 and new.brought_to_front == 0
+    assert {"note": False} in new.pick_arm_args
