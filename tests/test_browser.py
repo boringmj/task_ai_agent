@@ -1315,3 +1315,72 @@ def test_wait_future_cancels_worker_on_keyboard_interrupt():
             browser_mod._wait_future(fut, me, timeout=5,
                                      on_cancel=lambda: called.append(1))
     assert called == [1]
+
+
+def test_pick_pumps_page_events_so_a_manually_opened_tab_is_seen(fake_pw):
+    """用户刚手动开的新标签页会等一次页面调用才进 context.pages。
+
+    /pick 必须先碰当前页触发事件同步,否则只看到旧页:把窗口拉回旧页、只给旧页注入。
+    """
+    old = FakePage(url="http://127.0.0.1:8000/old", title="旧页")
+    new = FakePage(url="http://127.0.0.1:8000/new", title="新页")
+    context = FakeContext([old])
+    fake_pw.default_contexts = context
+    browser_mod.browser("open", url="http://127.0.0.1:8000/old", allow_private=True)
+
+    new.pick_result = _picked_info(selector="button#onenewtab")
+    synced = []
+
+    def title_sync():
+        # 模拟 Playwright 同步 API:一次页面调用之后 page 事件才把新标签页同步进来
+        if not synced:
+            context.pages.append(new)
+            synced.append(1)
+        return "旧页"
+
+    old.title = title_sync
+    old.brought_to_front = new.brought_to_front = 0
+    old.pick_result = None
+
+    out = browser_mod.browser("pick")
+
+    assert "选择器:button#onenewtab" in out
+    assert synced, "拿页面列表之前没有触发事件同步"
+    assert old.brought_to_front == 0 and new.brought_to_front == 0, \
+        "有多个标签页时不能把用户拉回旧页"
+    assert {"note": False} in old.pick_arm_args
+    assert {"note": False} in new.pick_arm_args
+
+
+def test_playwright_driver_spawn_is_isolated_from_terminal_ctrl_c(monkeypatch):
+    """Ctrl+C 不能顺带打死 Playwright 的 node 驱动(否则浏览器窗口跟着关)。"""
+    import asyncio
+    import os
+    import subprocess
+
+    seen = []
+
+    async def fake_exec(*args, **kwargs):
+        seen.append((args, kwargs))
+        return "ok"
+
+    monkeypatch.setattr(browser_mod, "_DRIVER_ISOLATED", False)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+    browser_mod._isolate_playwright_driver()
+    wrapped = asyncio.create_subprocess_exec
+
+    driver = (r"C:\x\playwright\driver\node.exe",
+              r"C:\x\playwright\driver\package\cli.js", "run-driver")
+    assert asyncio.run(wrapped(*driver)) == "ok"
+    kwargs = seen[-1][1]
+    if os.name == "nt":
+        flags = kwargs.get("creationflags", 0)
+        assert flags & subprocess.CREATE_NEW_PROCESS_GROUP
+        assert flags & subprocess.CREATE_NO_WINDOW
+    else:
+        assert kwargs.get("start_new_session") is True
+
+    assert asyncio.run(wrapped("python", "-c", "print(1)")) == "ok"
+    other = seen[-1][1]
+    assert "creationflags" not in other and "start_new_session" not in other, \
+        "只隔离 Playwright 驱动,其他子进程原样透传"

@@ -1176,8 +1176,52 @@ def cleanup_orphans() -> int:
     return total
 
 
+_DRIVER_ISOLATION_LOCK = threading.Lock()
+_DRIVER_ISOLATED = False
+
+
+def _isolate_playwright_driver() -> None:
+    """把 Playwright 的驱动进程移出终端的 Ctrl+C 广播范围。
+
+    Windows 控制台会把 Ctrl+C 发给同一控制台上的**所有**进程。Playwright 默认用
+    asyncio.create_subprocess_exec 起的 bundled node.exe 驱动没有新进程组,用户按
+    Ctrl+C 时驱动会一起收到并退出,浏览器窗口也跟着关掉 —— 表现为「/pick 按 Ctrl+C
+    浏览器没了」,而不是只取消选择。这里给该驱动进程加上和 host_shell 一样的
+    CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP;POSIX 用 start_new_session 放到
+    新会话/进程组。只影响 Playwright 驱动的 spawn,其他 asyncio 子进程原样透传。
+    """
+    global _DRIVER_ISOLATED
+    if _DRIVER_ISOLATED:
+        return
+    with _DRIVER_ISOLATION_LOCK:
+        if _DRIVER_ISOLATED:
+            return
+        import asyncio
+        original = asyncio.create_subprocess_exec
+        if getattr(original, "_agent_playwright_safe", False):
+            _DRIVER_ISOLATED = True
+            return
+        is_windows = os.name == "nt"
+        creationflags = (getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                         | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
+
+        async def _safe_exec(*args, **kwargs):
+            joined = " ".join(str(a) for a in args[:3]).lower()
+            if "playwright" in joined and ("run-driver" in joined or "cli.js" in joined):
+                if is_windows:
+                    kwargs.setdefault("creationflags", creationflags)
+                else:
+                    kwargs.setdefault("start_new_session", True)
+            return await original(*args, **kwargs)
+
+        _safe_exec._agent_playwright_safe = True
+        asyncio.create_subprocess_exec = _safe_exec
+        _DRIVER_ISOLATED = True
+
+
 def _start_playwright():
     """延迟导入并启动 Playwright(测试里会换成假的)。"""
+    _isolate_playwright_driver()
     try:
         from playwright.sync_api import sync_playwright
     except ImportError as exc:
@@ -1843,6 +1887,15 @@ class _Worker:
         return _wrap_external([f"已后退到:{new['url']}"], _diff_snapshots(old, new))
 
     def _open_pages(self) -> list:
+        # Playwright 同步 API 的 page 事件要等一次页面调用才落到 context.pages。
+        # 不先碰一下当前页的话,用户刚手动打开的新标签页还不在列表里,会误判成
+        # 只有旧页 —— 把窗口拉回旧页,而且只给旧页注入选择器。
+        page = self._page
+        if page is not None:
+            try:
+                page.title()
+            except Exception:  # noqa: BLE001 - 页面可能已关闭/正在导航
+                pass
         try:
             return [p for p in (self._context.pages or []) if not p.is_closed()]
         except Exception:  # noqa: BLE001
