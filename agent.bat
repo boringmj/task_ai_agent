@@ -1,5 +1,4 @@
 @echo off
 cd /d "%~dp0"
-call .\.venv\Scripts\activate
-python .\agent.py
+.\.venv\Scripts\python.exe .\agent.py
 exit
