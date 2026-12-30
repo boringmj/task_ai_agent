@@ -29,7 +29,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 
-from . import ctx, core, prompts
+from . import artifacts, ctx, core, prompts
 from .ctx import FS_ANY, FsGrant
 from .core import CONTAINER_WORKSPACE, scratch_scope
 from . import session as _session
@@ -220,6 +220,8 @@ class Task:
     created: str = field(default_factory=_now)
     updated: str = field(default_factory=_now)
     result: str = ""             # 最终报告(交回主 agent 的那段)
+    # 交接时的文件变动核对(授权写范围内相对任务开始基线的 added/modified/deleted)
+    artifacts: dict = field(default_factory=dict)
     error: str = ""
     ask: str = ""                # 挂起时:它要什么
     usage: dict = field(default_factory=dict)
@@ -257,6 +259,7 @@ class Task:
                 "fs": {"read": list(self.fs.read), "write": list(self.fs.write),
                        "delete": self.fs.delete, "scratch": list(self.fs.scratch)},
                 "result": self.result, "error": self.error, "ask": self.ask,
+                "artifacts": self.artifacts,
                 "usage": self.usage}
 
     def brief(self) -> str:
@@ -593,6 +596,11 @@ def dispatch(prompt: str, vm: bool = False, wait: bool = True,
         _TASKS[t.id] = t
     t.messages = _build_messages(t)
     _save(t)
+    # 全新任务重拍基线;恢复/续跑保留旧基线(见 artifacts.ensure_baseline)。
+    try:
+        artifacts.reset_baseline(_dir(t), t.fs)
+    except Exception:  # noqa: BLE001 - _run 里还会再试并如实报核对失败
+        pass
     _start(t)
 
     if not wait:
@@ -730,6 +738,11 @@ def _run(t: Task) -> None:
     # **每轮从零开始。** t.result 会在失败/中断时保留上一轮的报告,收尾的 _say 再把它
     # 打一遍 —— 看起来像这一轮的产出。先清掉,失败就是失败,不冒充结果。
     t.result = ""
+    artifact_err = ""
+    try:
+        artifacts.ensure_baseline(_dir(t), t.fs)
+    except Exception as exc:  # noqa: BLE001 - 核对失败不能带倒任务本身
+        artifact_err = f"拍基线失败:{type(exc).__name__}: {exc}"
     try:
         # **构造上下文也要在 try 里。** 它可能因为授权、VM 或输出缓冲失败而抛异常;
         # 放在外面的话线程当场就没了,任务永远停在 running —— 外面只能干等一个已经
@@ -781,6 +794,14 @@ def _run(t: Task) -> None:
         # 唤醒等待者之前,这两个都发生在同一段不可被打断的收尾里。
         try:
             t.status = outcome
+            # 交接前按基线刷新文件变动清单;失败也如实记进报告,不冒充"没改动"。
+            if not artifact_err:
+                try:
+                    t.artifacts = artifacts.refresh(_dir(t), t.fs)
+                except Exception as exc:  # noqa: BLE001
+                    t.artifacts = {"error": f"{type(exc).__name__}: {exc}"}
+            else:
+                t.artifacts = {"error": artifact_err}
             # **累加,不是覆盖** —— 一个任务可能跑了好几轮(挂起→答复、中断→接着做、
             # 验收后又被叫起来),人要的是它**一共**花了多少(见 _add_usage)。
             # 上下文都没建起来时 c 是 None:这一轮的账是 0,但状态、落盘、通报一样要走完。
@@ -940,8 +961,8 @@ def _clip(text: str, t: Task, limit: int = RESULT_MAX_CHARS) -> str:
               f"别凭猜补全。)")
 
 
-def report(t: Task) -> dict:
-    """把任务状态整理成交给主 agent 的一段话。"""
+def _report_basic(t: Task) -> dict:
+    """把任务状态整理成交给主 agent 的一段话(不含文件变动核对)。"""
     if t.status == "waiting_input":
         return {"status": "waiting_input", "task_id": t.id, "message": (
             f"[子 agent {t.id} 停下来等你决定]\n{t.ask}\n\n"
@@ -1004,6 +1025,16 @@ def report(t: Task) -> dict:
         f"`resume_task('{t.id}', answer='...')`,它会带着原来的上下文继续,不用重读一遍。\n"
         f"(想看它之前干了什么:/subtasks {t.id} log)"
     )}
+
+
+def report(t: Task) -> dict:
+    """把任务状态整理成交给主 agent 的一段话(含文件变动核对)。"""
+    r = _report_basic(t)
+    if t.status != "running":
+        extra = artifacts.format_report(t.artifacts or {}, tuple(t.fs.write or ()))
+        if extra:
+            r["message"] += extra
+    return r
 
 
 def _cost_line(t: Task) -> str:
