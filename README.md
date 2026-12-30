@@ -242,12 +242,13 @@ token 预算做确定性收缩(摘掉旧工具输出、截断超长消息,不调
 | `/tokens` | 上下文占用、本轮用量、本会话累计(含缓存命中)。累计账存在 `sessions/<会话>/usage.json`,重启后仍在;`/new` 会归零 |
 | `/ops [条数\|路径片段\|all]` | 操作审计:本会话里 AI(含子 agent)动过哪些文件、成功与否。只记文件的读写删移(grep/find 这类批量遍历不记);账在 `sessions/<会话>/ops.jsonl`,工作区外,模型够不到。`/new` 之后默认只显示重置之后的记录,旧账不删(`/ops all` 看全部)。**这条指令不进模型的提示词** —— 它是用户自己核对用的 |
 | `/snap [diff\|快照号\|all]` | 每轮快照:**本轮 AI 真动过文件才拍**(纯聊天轮零开销),拍进会话目录里的**影子 git 仓库**(`sessions/<会话>/shadow.git`,不碰你自己的 git;没装 git 自动停用)。每轮是一对:`before:` 轮前基线 + `after:` 轮后状态,**AI 碰过哪些文件 = 两张之间的 diff** —— 所以 `/snap <号>` 只列这些文件,恢复命令也只动这些文件(不会把你手改的东西一起抹掉);`/snap diff` 看快照之后又变了什么。`/new` 之后默认只列重置后的新快照,旧快照不删(`/snap all` 可看,旧快照号也能直接查/恢复)。同样不进模型的提示词 |
-| `/pick` | 在 agent 已打开的浏览器窗口里手动点选一个元素(移动高亮、点击选中、Esc/Ctrl+C 取消);选中后元素旁弹出带焦点的页内编辑框,可输入说明后点「发送」/按 Ctrl+Enter(留空=只交元素,「取消」/Esc=放弃),元素信息和说明一起作为 `[系统]` 消息交给 AI;子框架内选中时改在终端询问说明。需浏览器已打开;`BROWSER_PICK_TIMEOUT` 调点选上限,`BROWSER_PICK_NOTE_TIMEOUT` 调编辑框等待上限 |
+| `/pick` | 在 agent 已打开的浏览器窗口里手动点选一个元素(移动高亮、点击选中,页面 Esc / 固定输入行终端 Esc / Ctrl+C 取消);选中后元素旁弹出带焦点的页内编辑框,可输入说明后点「发送」/按 Ctrl+Enter(留空=只交元素,「取消」/Esc=放弃),元素信息和说明一起作为 `[系统]` 消息交给 AI;子框架内选中时改在终端询问说明。需浏览器已打开;`BROWSER_PICK_TIMEOUT` 调点选上限,`BROWSER_PICK_NOTE_TIMEOUT` 调编辑框等待上限 |
 | `/subtasks [任务号] [enter\|kill\|log\|all\|off]` | 看子 agent 在干什么 / 接管它 / 叫停它;不带参数的清单末尾给本会话所有子 agent 的合计用量(含已关闭的) |
 | `/sessions` | 列出这个工作区的全部会话:标题、最后使用时间、当前是哪个 |
 | `/switch [会话id\|new]` | 切换会话(连带换它自己的虚拟机磁盘) |
 | `/compact` | 手动压缩对话历史,释放上下文 |
 | `/verbose [安静\|思考\|全部]` | 终端刷多少:思考正文、前置思考、工具参数。默认安静;不改功能,只改显示 |
+| `/effort [档位]` | 查看或切换主 agent 的思考强度;档位随当前模型而定(默认模型支持 `none`/`low`/`high`/`max`,可用 `MODEL_EFFORTS` 按模型配置),立即生效,重启后回到 `.env` 的 `REASONING_EFFORT` |
 | `/reset`(别名 `/new`) | 丢掉对话历史重新开始:对话、`/ops` 默认视图、`/snap` 默认视图一起从新对话算起(旧账和旧快照**不删**,`/ops all`、`/snap all` 仍可查)。工作区文件、记忆文件、VM 磁盘都不动;记忆每轮重读,改了文件下一轮就生效 |
 | `/vmreset` | 重置虚拟机:删掉本会话的磁盘,用基础镜像重来(不可撤销) |
 | `/exit`(别名 `/quit`) | 退出(裸敲 `exit` / `quit` 等价) |
@@ -263,6 +264,7 @@ token 预算做确定性收缩(摘掉旧工具输出、截断超长消息,不调
 | `REASONING_EFFORT` | 空 | 主 agent 默认思考强度(DeepSeek 官方 `reasoning_effort` 取值:`none`/`low`/`high`/`max`,默认 `high`;留空 = 不发送该字段) |
 | `SUBAGENT_MODELS` | 空 | 子 agent 可选模型白名单(逗号分隔);主模型始终允许,留空 = 只能继承主模型 |
 | `SUBAGENT_EFFORTS` | `none,low,high,max` | 子 agent 可选思考强度档位(DeepSeek 官方取值);不传 `effort` 时继承父 agent/全局设置 |
+| `MODEL_EFFORTS` | 空 | 按模型配置可用思考档位,如 `deepseek-flash=none,low,high,max;new-model=low,max`;没配的模型回退到 `SUBAGENT_EFFORTS`。主 agent `/effort` 和子 agent `effort` 都按目标模型校验 |
 | `MODEL_CONTEXT_TOKENS` | 空 | 按模型配置上下文窗口,如 `deepseek-flash=1000000,deepseek-reasoner=64000`;没配的仍用 `MAX_CONTEXT_TOKENS` |
 | `DEEPSEEK_BASE_URL` | `https://api.deepseek.com` | 对话基址。默认官方;第三方 OpenAI 兼容网关改这里,key 也跟着换 |
 | `DEEPSEEK_TOOLS_BASE_URL` | `https://api.deepseek.com` | 官方 Search / Fetch 的基址。对话走第三方时,官方搜索/抓取仍可单独使用(末尾的 `/v1` 会被自动剥掉) |
@@ -312,6 +314,7 @@ token 预算做确定性收缩(摘掉旧工具输出、截断超长消息,不调
 | `SUBAGENT_MAX_STEPS` | `60` | 子 agent 单轮步数上限 |
 | `SUBAGENT_WAIT_MAX` | `1800` | 主 agent `wait=true` 最多等多久(秒) |
 | `SUBAGENT_MODELS` / `SUBAGENT_EFFORTS` | 空 / `none,low,high,max` | 子 agent 可用模型白名单 / 思考强度档位;派活时传 `model`/`effort`,不传继承父 agent |
+| `MODEL_EFFORTS` | 空 | 按模型覆盖可用思考档位(如 `m1=low,max;m2=none,high`);`/effort` 与子 agent 都按目标模型校验 |
 | `GIT_TIMEOUT` | `120` | 单条 git 命令的硬超时(秒) |
 | `FETCH_TIMEOUT` | `10.0` | 单次网页请求超时(秒) |
 | `MAX_WRITE_BYTES` | `3145728` | 单次写入护栏(3MB) |

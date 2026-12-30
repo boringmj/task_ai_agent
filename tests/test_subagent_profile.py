@@ -28,6 +28,7 @@ class _Recorder:
 def _configure(monkeypatch, **kw):
     monkeypatch.setattr(core, "SUBAGENT_MODELS", kw.get("models", ()))
     monkeypatch.setattr(core, "SUBAGENT_EFFORTS", kw.get("efforts", core.DEEPSEEK_REASONING_EFFORTS))
+    monkeypatch.setattr(core, "MODEL_EFFORTS", kw.get("model_efforts", {}))
     monkeypatch.setattr(core, "MODEL_CONTEXT_LIMITS", kw.get("limits", {}))
     monkeypatch.setattr(core, "REASONING_EFFORT", kw.get("effort", ""))
 
@@ -108,7 +109,7 @@ def test_dispatch_rejects_unlisted_model_or_effort(model, monkeypatch):
                        model="invented-model")
     assert r["status"] == "error" and "SUBAGENT_MODELS" in r["message"]
     r2 = tasks.dispatch("看一下", fs=helpers.grant(), wait=False, effort="extreme")
-    assert r2["status"] == "error" and "SUBAGENT_EFFORTS" in r2["message"]
+    assert r2["status"] == "error" and "MODEL_EFFORTS" in r2["message"]
     assert not tasks._TASKS
 
 

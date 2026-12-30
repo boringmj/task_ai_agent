@@ -124,6 +124,44 @@ def cmd_verbose(ctx: Context) -> str:
 
 
 @command(
+    "/effort",
+    "查看或切换当前主 agent 的思考强度(档位随模型而定,如 none/low/high/max)。",
+    usage="""
+/effort                 看当前模型、当前档位和该模型支持的档位。
+/effort <档位>          切换主 agent 的思考强度,立即生效(下一轮请求带上 reasoning_effort)。
+                        默认模型支持 none / low / high / max(none 关闭思考);
+                        不同模型支持哪些档位由 MODEL_EFFORTS 配置,
+                        没单独配置时回退到 SUBAGENT_EFFORTS。
+                        只影响主 agent 及之后继承该设置的子 agent;
+                        退出重启后回到 .env 的 REASONING_EFFORT 设置。
+""",
+    hint="用户觉得简单请求太慢(可降档)或硬任务推理不够深(可升档),"
+         "或在问当前模型思考强度时,可以建议他用这个指令。",
+)
+def cmd_effort(c: Context) -> str:
+    from .. import core, ctx as agent_ctx, llm
+    me = agent_ctx.current()
+    model = getattr(me, "model", "") or core.MODEL
+    levels = tuple(core.efforts_for_model(model))
+    current = llm.active_effort()
+    want = (c.args or "").strip().lower()
+    if not want:
+        shown = current or "未显式设置(请求不发送 reasoning_effort,由服务端默认;DeepSeek 默认 high)"
+        return (f"当前模型:{model}\n"
+                f"当前思考强度:{shown}\n"
+                f"该模型可用档位:{' / '.join(levels) or '(无)'}\n"
+                f"用法:/effort <档位>")
+    if want not in levels:
+        return (f"模型 {model} 不支持思考强度 {want!r}。"
+                f"可用档位:{' / '.join(levels) or '(无)'}。")
+    me.reasoning_effort = want
+    core.REASONING_EFFORT = want
+    llm.REASONING_EFFORT = want
+    note = "(会关闭思考模式)" if want == "none" else ""
+    return f"主 agent 思考强度已切到 {want}{note}。下一轮请求生效;重启后回到 .env 的设置。"
+
+
+@command(
     "/exit",
     "退出程序。",
     usage="""

@@ -546,16 +546,23 @@ def _resolve_profile(model: str = "", effort: str = "") -> tuple[str, str, str]:
     else:
         chosen_model = parent_model
 
+    model_levels = tuple(core.efforts_for_model(chosen_model))
+    allowed_efforts = {x.lower() for x in model_levels}
     if req_effort:
-        allowed_efforts = {x.lower() for x in core.SUBAGENT_EFFORTS}
         if req_effort not in allowed_efforts:
-            names = "、".join(core.SUBAGENT_EFFORTS) or "(空)"
+            names = "、".join(model_levels) or "(空)"
             return "", "", (
-                f"思考强度 {req_effort!r} 不在允许列表里(可用:{names})。"
-                "可用 SUBAGENT_EFFORTS 配置;不传 effort 则继承父 agent/全局设置。")
+                f"模型 {chosen_model} 不支持思考强度 {req_effort!r}"
+                f"(可用:{names})。可用 MODEL_EFFORTS 按模型配置;"
+                "不传 effort 则继承父 agent/全局设置。")
         chosen_effort = req_effort
     else:
         chosen_effort = parent_effort
+        if chosen_effort and chosen_effort not in allowed_efforts:
+            names = "、".join(model_levels) or "(空)"
+            return "", "", (
+                f"模型 {chosen_model} 不支持继承的思考强度 {chosen_effort!r}"
+                f"(可用:{names});请显式传一个该模型支持的 effort。")
     return chosen_model, chosen_effort, ""
 
 

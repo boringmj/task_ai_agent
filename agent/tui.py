@@ -213,8 +213,11 @@ def _enter_bindings(tui=None):
     multiline 下是换行,这里显式绑成提交,和用户要的「Enter 提交」一致。
     """
     from prompt_toolkit.key_binding import KeyBindings
+    from prompt_toolkit.filters import Condition
 
     kb = KeyBindings()
+    pick_active = Condition(
+        lambda: tui is not None and getattr(tui, "_pick_running", lambda: False)())
 
     @kb.add("c-m")
     def _submit(event):
@@ -242,7 +245,22 @@ def _enter_bindings(tui=None):
     def _newline2(event):
         event.current_buffer.insert_text("\n")
 
+    # /pick 等待选择期间,终端按 Esc 取消(只在 pick 活跃时生效,eager 避免等
+    # escape 序列超时才响应;此时不会有 Ctrl+Enter 提交流程需要它让路)。
+    @kb.add("escape", filter=pick_active, eager=True)
+    def _cancel_pick(event):
+        if tui is not None:
+            tui._cancel_pick()
+
     return kb
+
+
+def _is_pick_command(raw: str) -> bool:
+    """输入的指令主名是不是 /pick(带参数时也要认出来,好交给异步路径取消)。"""
+    s = (raw or "").lstrip()
+    if not s.startswith("/"):
+        return False
+    return s.split(None, 1)[0].lower() == "/pick"
 
 
 def _flush_seconds() -> float:
@@ -291,6 +309,9 @@ class TUI:
         self.pending_commands: list[str] = []
         self.confirm: _Confirm | None = None
         self._asking = False               # 正在临时询问一行文字(见 _ask_text)
+        # /pick 异步执行:主线程保持输入框可用,才能接住终端 Esc;完成/取消后清理。
+        self._pick_thread: threading.Thread | None = None
+        self._pick_ctx = None
         self.exit = False
 
     # ---------------------------------------------------------------- 主循环
@@ -329,6 +350,11 @@ class TUI:
                     refresh_interval=0.25,
                     enable_history_search=True,
                 )
+                # 单独按 Esc 取消 /pick 时别等默认的 0.5 秒转义序列超时。
+                try:
+                    self.session.app.ttimeoutlen = 0.1
+                except Exception:  # noqa: BLE001 - 老版本/测试注入对象没有该属性
+                    pass
 
             # **整个会话期间都代理 stdout**(不只是 prompt 那一刻)—— 工作线程的输出
             # 可能正好落在两次 prompt 之间;那时没有 app,代理会直接写,也不会冲掉输入行。
@@ -343,6 +369,7 @@ class TUI:
                             self._drain()
                             if self.exit:
                                 break
+                            self._poll_pick()
                             self._run_pending_commands()
                             if self.exit:
                                 break
@@ -393,6 +420,8 @@ class TUI:
 
     def _rprompt(self):
         from prompt_toolkit.formatted_text import FormattedText
+        if self._pick_running():
+            return FormattedText([("class:rprompt", "/pick 等待选择 · 终端 Esc 取消")])
         if self.confirm is not None:
             left = max(0, int(self.confirm.deadline - time.time()))
             return FormattedText([("class:rprompt", f"确认[y/n] · 剩余 {left}s")])
@@ -432,13 +461,15 @@ class TUI:
                 self._start_pending_input()
                 self._start_idle_work()
                 continue
-            # 确认请求需要把提示符切成 y/n;用户正在打字时等他提交/清空。
             if self._should_wake() and not self.session.default_buffer.text.strip():
                 try:
                     app.exit(result=_TUI_IDLE)
                 except Exception:  # noqa: BLE001 - app 刚好已经结束,不用再管
                     pass
                 return
+            # /pick 在线程里跑:完成时在这儿收尾并处理它排入的 pending_input。
+            if self._poll_pick():
+                continue
 
     def _should_wake(self) -> bool:
         """还需要让出 prompt 的事:**只剩确认请求**(其余在一轮结束时原地处理)。"""
@@ -504,9 +535,13 @@ class TUI:
         return True
 
     def _shutdown(self) -> None:
+        if self._pick_running():
+            self._cancel_pick()
         ev = getattr(ctx.current(), "cancel_event", None)
         if ev is not None:
             ev.set()
+        if self._pick_thread is not None and self._pick_thread.is_alive():
+            self._pick_thread.join(timeout=3)
         # 先作废确认请求,再等一轮结束 —— 否则工作线程可能正卡在「等 y/n」上,
         # 白白等满 join 的超时。
         self._invalidate_confirms()
@@ -563,6 +598,9 @@ class TUI:
         raw = (text or "").rstrip()
         if not raw.strip():
             return
+        if self._pick_running():
+            cli.console.print("(/pick 正在等待选择;按 Esc 取消后再操作)", style="dim")
+            return
         # 一轮刚好在这行提交前结束:先把状态收干净,这行才不会当成"上一轮的输入"。
         if self.turn is not None and not self.turn.is_alive():
             self._drain()
@@ -595,6 +633,11 @@ class TUI:
         if raw.strip().lower() in cli._EXIT_WORDS:
             raw = "/exit"
         if raw.lstrip().startswith("/"):
+            if _is_pick_command(raw):
+                # /pick 要等用户在浏览器里点选(最长 2 分钟),不能堵住主线程:
+                # 放到后台线程,输入框继续活着,才能接住终端 Esc。
+                self._start_pick_command(raw)
+                return
             try:
                 handled, should_exit = cli._handle_command(raw, self.messages)
             except KeyboardInterrupt:
@@ -610,9 +653,77 @@ class TUI:
             return
         self._start_turn(raw)
 
+    def _pick_running(self) -> bool:
+        return self._pick_thread is not None
+
+    def _start_pick_command(self, raw: str) -> None:
+        if self._pick_running():
+            return
+        c = ctx.current()
+        c.cancel_event = threading.Event()
+        self._pick_ctx = c
+
+        def worker():
+            try:
+                with ctx.use(c):
+                    try:
+                        _handled, should_exit = cli._handle_command(
+                            raw, self.messages)
+                    except KeyboardInterrupt:
+                        cli.console.print("(指令已中断)", style="dim")
+                        return
+                    except Exception as exc:  # noqa: BLE001
+                        cli.console.print(
+                            f"! 指令执行失败:{type(exc).__name__}: {exc}",
+                            style="yellow", markup=False)
+                        return
+                if should_exit:
+                    self.exit = True
+            finally:
+                pass
+
+        th = threading.Thread(target=worker, daemon=True, name="tui-pick")
+        self._pick_thread = th
+        th.start()
+
+    def _cancel_pick(self) -> bool:
+        """取消正在等待的 /pick:置取消信号并触发浏览器动作取消钩子。"""
+        c = self._pick_ctx
+        if c is None:
+            return False
+        ev = getattr(c, "cancel_event", None)
+        if ev is not None:
+            ev.set()
+        cancel = getattr(c, "cancel", None)
+        if callable(cancel):
+            try:
+                cancel()
+            except Exception:  # noqa: BLE001
+                pass
+        return True
+
+    def _poll_pick(self) -> bool:
+        """后台 /pick 线程结束后收尾(清状态、处理它排入的待输入)。"""
+        th = self._pick_thread
+        if th is None or th.is_alive():
+            return False
+        th.join()
+        c = self._pick_ctx
+        self._pick_thread = None
+        self._pick_ctx = None
+        if c is not None:
+            c.cancel_event = None
+        self._start_pending_input()
+        return True
+
     def _run_pending_commands(self) -> None:
+        if self._pick_running():
+            return
         while self.pending_commands and self.turn is None and not self.exit:
             text = self.pending_commands.pop(0)
+            if _is_pick_command(text):
+                self._start_pick_command(text)
+                return
             if user_shell.is_shell_line(text):
                 try:
                     start_turn = cli._run_shell_shortcut(text)
@@ -779,6 +890,17 @@ class TUI:
             req.expired = True
             req.done.set()
             self.confirm = None
+        if self._pick_running():
+            self._cancel_pick()
+            try:
+                cli.console.print("(正在取消 /pick 选择…)", style="dim")
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                self.session.default_buffer.reset()
+            except Exception:  # noqa: BLE001
+                pass
+            return
         if self.turn is not None and self.turn.is_alive():
             self._cancel()
             try:

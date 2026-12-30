@@ -2645,7 +2645,7 @@ def browser(action: str, url: str = "", ref: str = "", value: str = "",
                     ctx.out().print(
                         "请在浏览器窗口中点击要选择的元素;选中后可在页面里补充说明"
                         "(Ctrl+Enter 发送;页面按 Esc 或点顶部「取消」取消;"
-                        "终端可按 Ctrl+C)...", style="dim")
+                        "终端可按 Esc(固定输入行)或 Ctrl+C)...", style="dim")
                 else:
                     ctx.out().print(
                         "请在浏览器窗口中点击要选择的元素"

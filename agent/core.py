@@ -37,6 +37,29 @@ SUBAGENT_EFFORTS = _env_list("SUBAGENT_EFFORTS",
                              ",".join(DEEPSEEK_REASONING_EFFORTS))
 
 
+def _parse_model_efforts(raw: str) -> dict[str, tuple[str, ...]]:
+    """解析按模型区分的思考强度档位:`模型=low,max;模型2=none,high`。"""
+    out: dict[str, tuple[str, ...]] = {}
+    for part in (raw or "").split(";"):
+        if "=" not in part:
+            continue
+        name, _, vals = part.partition("=")
+        levels = tuple(v.strip().lower() for v in vals.split(",") if v.strip())
+        if name.strip() and levels:
+            out[name.strip()] = levels
+    return out
+
+
+# 按模型配置可用思考档位;没单独配的模型回退到 SUBAGENT_EFFORTS。
+# 例:MODEL_EFFORTS=deepseek-flash=none,low,high,max;future-model=low,max
+MODEL_EFFORTS = _parse_model_efforts(os.environ.get("MODEL_EFFORTS", ""))
+
+
+def efforts_for_model(model: str) -> tuple[str, ...]:
+    """这个模型允许的思考强度档位(先查 MODEL_EFFORTS,再回退 SUBAGENT_EFFORTS)。"""
+    return MODEL_EFFORTS.get((model or "").strip()) or SUBAGENT_EFFORTS
+
+
 def _parse_model_limits(raw: str) -> dict[str, int]:
     """解析 `模型=窗口token,模型2=窗口token`;坏项忽略,不阻塞启动。"""
     out: dict[str, int] = {}

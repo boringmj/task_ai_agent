@@ -14,7 +14,7 @@ import time
 import pytest
 from rich.console import Console
 
-from agent import cli, ctx, tasks, tui
+from agent import cli, ctx, session, tasks, tui
 
 
 @pytest.fixture(autouse=True)
@@ -339,20 +339,127 @@ def test_attached_input_goes_to_the_subagent(monkeypatch):
 def test_command_interrupt_does_not_escape_tui(monkeypatch):
     """/pick 等指令执行中按 Ctrl+C:只打断这条指令,不能带着 traceback 退出程序。"""
     out = _quiet(monkeypatch)
+    entered = threading.Event()
 
     def boom(text, messages):
+        entered.set()
         raise KeyboardInterrupt
 
     monkeypatch.setattr(cli, "_handle_command", boom)
     t = tui.TUI([], "s")
     t._submit("/pick")
+    assert entered.wait(2), "/pick 应放进后台线程执行"
+    t._pick_thread.join(2)
+    t._poll_pick()
     assert "指令已中断" in out.getvalue()
     assert t.exit is False
 
+    entered.clear()
     t2 = tui.TUI([], "s")
     t2.pending_commands.append("/pick")
     t2._run_pending_commands()
+    assert entered.wait(2)
+    t2._pick_thread.join(2)
+    t2._poll_pick()
     assert t2.exit is False and t2.pending_commands == []
+
+
+def test_pick_runs_async_and_cancel_event_reaches_worker(monkeypatch):
+    out = _quiet(monkeypatch)
+    started = threading.Event()
+
+    def fake_handle(text, messages):
+        started.set()
+        ev = ctx.current().cancel_event
+        deadline = time.time() + 3
+        while time.time() < deadline:
+            if ev is not None and ev.is_set():
+                raise KeyboardInterrupt
+            time.sleep(0.01)
+        return True, False
+
+    monkeypatch.setattr(cli, "_handle_command", fake_handle)
+    c = ctx.AgentCtx(role="main")
+    with ctx.use(c):
+        t = tui.TUI([], "s")
+        t._submit("/pick")
+        assert started.wait(2)
+        assert t._pick_running() is True
+        assert t._cancel_pick() is True
+        t._pick_thread.join(2)
+        t._poll_pick()
+    assert not t._pick_running()
+    assert c.cancel_event is None
+    assert "指令已中断" in out.getvalue()
+
+
+def test_finished_pick_queues_message_for_a_turn(monkeypatch):
+    """后台 /pick 完成后,_poll_pick 要清掉取消事件并启动它排入的那一轮。"""
+    out = _quiet(monkeypatch)
+
+    def fake_handle(text, messages):
+        ctx.current().pending_input.append(session.SYSTEM_TAG + "选中的元素")
+        return True, False
+
+    monkeypatch.setattr(cli, "_handle_command", fake_handle)
+    started = []
+
+    def fake_run(messages, text):
+        started.append(text)
+        ctx.current().pending_input.clear()
+
+    monkeypatch.setattr(cli, "_run_turn", fake_run)
+    c = ctx.AgentCtx(role="main")
+    with ctx.use(c):
+        t = tui.TUI([], "s")
+        t._submit("/pick")
+        t._pick_thread.join(2)
+        t._poll_pick()
+        t.turn.join(2)
+    assert started == [None]
+    assert c.cancel_event is None, "取消事件要清掉,下一轮才能新建"
+    assert not c.pending_input
+    assert "指令已中断" not in out.getvalue()
+
+
+def test_escape_key_cancels_active_pick(monkeypatch):
+    """终端输入 Esc 键时,如果 /pick 在等待,就触发取消钩子。"""
+    from prompt_toolkit import PromptSession
+    from prompt_toolkit.input import create_pipe_input
+    from prompt_toolkit.output import DummyOutput
+
+    _quiet(monkeypatch)
+    with create_pipe_input() as inp:
+        t = tui.TUI([], "s")
+        c = ctx.AgentCtx(role="main")
+        c.cancel_event = threading.Event()
+        called = []
+        c.cancel = lambda: called.append(1)
+        t._pick_ctx = c
+        t._pick_thread = object()           # 标记活跃(pick 正在等待)
+        s = PromptSession(input=inp, output=DummyOutput(), multiline=True,
+                          key_bindings=tui._enter_bindings(t))
+        s.app.ttimeoutlen = 0.05
+        box: dict = {}
+
+        def work():
+            try:
+                box["v"] = s.prompt("> ")
+            except KeyboardInterrupt:
+                box["interrupted"] = True
+
+        th = threading.Thread(target=work, daemon=True)
+        th.start()
+        time.sleep(0.25)
+        inp.send_text("\x1b")
+        deadline = time.time() + 2
+        while time.time() < deadline and not c.cancel_event.is_set():
+            time.sleep(0.02)
+        assert c.cancel_event.is_set(), "Esc 没触发取消"
+        assert called == [1]
+        inp.send_text("\x03")              # 让测试里的 prompt 退出
+        th.join(2)
+    assert th.is_alive() is False
 
 
 def test_command_while_a_turn_runs_is_queued(monkeypatch):

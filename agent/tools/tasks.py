@@ -49,9 +49,9 @@ from .registry import tool
             },
             "effort": {
                 "type": "string",
-                "description": "可选:子 agent 的思考强度,DeepSeek 官方取值为 "
-                               "none / low / high / max(none 关闭思考,默认 high)。"
-                               "不填 = 继承父 agent/全局设置;必须在 SUBAGENT_EFFORTS 里。",
+                "description": "可选:子 agent 的思考强度(默认可选 none / low / high / max,"
+                               "具体随模型而定,可用 MODEL_EFFORTS 按模型配置)。"
+                               "不填 = 继承父 agent/全局设置,继承值也必须是该模型支持的档位。",
             },
             "write": {
                 "type": "array",

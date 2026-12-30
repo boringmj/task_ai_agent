@@ -62,7 +62,8 @@ def _queue_pick_for_ai(result: str, note: str) -> None:
     "/pick",
     "在 agent 已打开的浏览器窗口里手动点选一个元素,可再补一句说明,一起交给 AI。",
     usage="""
-/pick            进入元素选择模式:移动鼠标会高亮元素,点一下选中;页面里按 Esc 或终端 Ctrl+C 取消。
+/pick            进入元素选择模式:移动鼠标会高亮元素,点一下选中;页面里按 Esc、
+                 固定输入行模式下终端按 Esc,或终端 Ctrl+C 取消。
                  默认最多等 120 秒(BROWSER_PICK_TIMEOUT 可调)。点选不会触发页面本身的点击/跳转。
                  选中后元素旁会弹出页内编辑框(自动聚焦):
                    · 输入说明后点「发送」或按 Ctrl+Enter:说明和元素信息一起交给 AI;
@@ -77,7 +78,7 @@ def _queue_pick_for_ai(result: str, note: str) -> None:
          "或 AI 没调用 pick 时,可建议用户敲 /pick(选中后可在页面里补一句想做什么)。",
 )
 def cmd_pick(c: Context) -> str:
-    """用户侧的 pick 入口:阻塞等待点选(期间终端没有提示符,靠浏览器和 Ctrl+C 取消)。"""
+    """用户侧的 pick 入口:阻塞等待点选(TUI 下在后台线程跑,终端 Esc/Ctrl+C 取消)。"""
     from ..tools import browser as browser_tool
     if (c.args or "").strip():
         return "用法:/pick(不需要参数)"
@@ -87,9 +88,10 @@ def cmd_pick(c: Context) -> str:
     try:
         picked = browser_tool.browser("pick", in_page_note=True)
     except KeyboardInterrupt:
-        # TUI 里命令跑在主线程;Ctrl+C 会在 _wait_future 里取消浏览器线程后抛出,
-        # 必须在这里接住 —— 否则 KeyboardInterrupt 会穿过 _submit 把整个 TUI 带走。
-        return "已取消元素选择(Ctrl+C),没有交给 AI。"
+        # TUI 下命令在后台线程跑:终端 Esc 会置 cancel_event,浏览器动作取消后
+        # 这里抛出 KeyboardInterrupt;老 REPL 则是 Ctrl+C 直接抛出。都要接住,
+        # 只结束本次选择,别让中断穿出去。
+        return "已取消元素选择,没有交给 AI。"
     except TimeoutError as exc:
         return f"元素选择超时:{exc}"
     except Exception as exc:  # noqa: BLE001 - 用户指令不能把终端会话带崩
