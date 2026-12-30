@@ -41,6 +41,17 @@ from .registry import tool
                                "true = 在这儿干等它出结果:会把你这一轮卡住"
                                "(期间派不了别的活、终端也还不回给用户)。",
             },
+            "model": {
+                "type": "string",
+                "description": "可选:给这个子 agent 指定模型。不填 = 继承主 agent 的模型。"
+                               "只能填配置 SUBAGENT_MODELS 允许的模型名;"
+                               "子 agent 整个生命周期都用这个模型,恢复也不换。",
+            },
+            "effort": {
+                "type": "string",
+                "description": "可选:子 agent 的思考强度(如 low / medium / high)。"
+                               "不填 = 继承父 agent/全局设置;必须在 SUBAGENT_EFFORTS 里。",
+            },
             "write": {
                 "type": "array",
                 "items": {"type": "string"},
@@ -74,6 +85,8 @@ from .registry import tool
                         "read": {"type": "array", "items": {"type": "string"}},
                         "allow_delete": {"type": "boolean"},
                         "vm": {"type": "boolean"},
+                        "model": {"type": "string"},
+                        "effort": {"type": "string"},
                     },
                 },
                 "description": "**一次派好几件互相独立的活时用这个**(比连着调好几次省往返)。"
@@ -89,7 +102,8 @@ from .registry import tool
 )
 def dispatch_task(task: str = "", vm: bool = False, wait: bool = False,
                   write: list | None = None, read: list | None = None,
-                  allow_delete: bool = False, batch: list | None = None) -> str:
+                  allow_delete: bool = False, batch: list | None = None,
+                  model: str = "", effort: str = "") -> str:
     from .. import ctx, tasks
     from ..ctx import FS_ANY, FsGrant
     from .container import prepare_scopes
@@ -118,6 +132,8 @@ def dispatch_task(task: str = "", vm: bool = False, wait: bool = False,
             _prep(grant)
             items.append({"prompt": str(one["task"]).strip(),
                           "vm": bool(one.get("vm")),
+                          "model": str(one.get("model") or ""),
+                          "effort": str(one.get("effort") or ""),
                           "fs": grant, "wait": False})
         results, note = tasks.dispatch_batch(items)
         ok = [r["task_id"] for r in results if r.get("task_id")]
@@ -133,7 +149,8 @@ def dispatch_task(task: str = "", vm: bool = False, wait: bool = False,
         return "错误:任务描述是空的 —— 子 agent 不知道要干什么。"
     fs = _fs(write, read, allow_delete)
     _prep(fs)
-    r = tasks.dispatch(task, vm=vm, wait=wait, fs=fs)
+    r = tasks.dispatch(task, vm=vm, wait=wait, fs=fs,
+                       model=model, effort=effort)
     return r.get("message") or (f"已派给 {r['task_id']},它在后台跑。"
                                 f"用 task_status 看进展;干完我会告诉你。")
 

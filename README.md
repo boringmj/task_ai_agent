@@ -34,7 +34,7 @@
 
 | | |
 | --- | --- |
-| **子 agent 编排** | 派活(`dispatch_task`)、挂起提问(`suspend`)、验收 / 打回 / 续跑。每批可带缓存预热闸门;并发上限默认 10 |
+| **子 agent 编排** | 派活(`dispatch_task`)、挂起提问(`suspend`)、验收 / 打回 / 续跑。每批可带缓存预热闸门;并发上限默认 10;子 agent 可按任务指定模型与思考强度(白名单/档位由配置决定,默认继承主 agent) |
 | **三层沙箱** | Docker 容器(默认)、QEMU/Alpine 虚拟机(按需)、工作区；VM 里还有 vmserver 提供命令执行与端口转发 |
 | **技能系统** | 三级加载:元数据常驻、正文按需、资源用到才读。技能再多也只按每个约 100 词占常驻空间 |
 | **长期记忆** | `<工作区>/.agent/memory.md`。新会话把它冻结成对话的第一条消息(之后不再改动);之后记忆变了,只在历史末尾追加一条**最新全量**通知,历史里那份标明已过期。agent 会自己判断该记什么 |
@@ -190,7 +190,7 @@ token 预算做确定性收缩(摘掉旧工具输出、截断超长消息,不调
 | **子 agent** (5) | `dispatch_task` `task_status` `finish_task` `resume_task`(仅主)、`suspend`(仅子) |
 | **回收站** (4) | `delete_file` `delete_dir` `restore_file` `purge_trash`(仅主) |
 | **联网** (4) | `fetch_url`(阅读模式)`fetch_text`(原样)`web_search` `download` |
-| **浏览器** (1) | `browser`(仅主)—— 用系统已装的 Chrome/Edge 操作真实网页;独立 profile;`open` `read` `snapshot` `pick` `click` `fill` `press` `scroll` `back` `tabs` `switch` `close_tab` `upload` `download` `screenshot` `close`;快照支持开放 shadow DOM 与跨域 iframe;`pick` 让用户在可见窗口点选元素并回传选择器/属性/HTML |
+| **浏览器** (1) | `browser`(仅主)—— 用系统已装的 Chrome/Edge 操作真实网页;独立 profile;`open` `read` `snapshot` `pick` `eval` `click` `fill` `press` `scroll` `back` `tabs` `switch` `close_tab` `upload` `download` `screenshot` `close`;快照支持开放 shadow DOM 与跨域 iframe;`pick` 让用户在可见窗口点选元素并回传选择器/属性/HTML;`eval` 在页面主框架执行 JS(需 `confirm=true`,结果 JSON 化并限长) |
 | **记忆** (2) | `remember` `read_memory`(仅主) |
 | **桌面** (8) | `click` `type_text` `press_keys` `drag` `scroll` `move_mouse` `clear_marker` `read_clipboard`(全部仅主) |
 | **图片与屏幕** (2) | `img`、`screen`(仅主) |
@@ -260,6 +260,10 @@ token 预算做确定性收缩(摘掉旧工具输出、截断超长消息,不调
 | --- | --- | --- |
 | `DEEPSEEK_API_KEY` | 必填 | API key |
 | `MODEL` | `deepseek-flash` | 模型名 |
+| `REASONING_EFFORT` | 空 | 主 agent 默认思考强度(OpenAI 兼容 `reasoning_effort`:如 `low`/`medium`/`high`;留空 = 不发送该字段) |
+| `SUBAGENT_MODELS` | 空 | 子 agent 可选模型白名单(逗号分隔);主模型始终允许,留空 = 只能继承主模型 |
+| `SUBAGENT_EFFORTS` | `low,medium,high` | 子 agent 可选思考强度档位;不传 `effort` 时继承父 agent/全局设置 |
+| `MODEL_CONTEXT_TOKENS` | 空 | 按模型配置上下文窗口,如 `deepseek-flash=1000000,deepseek-reasoner=64000`;没配的仍用 `MAX_CONTEXT_TOKENS` |
 | `DEEPSEEK_BASE_URL` | `https://api.deepseek.com` | 对话基址。默认官方;第三方 OpenAI 兼容网关改这里,key 也跟着换 |
 | `DEEPSEEK_TOOLS_BASE_URL` | `https://api.deepseek.com` | 官方 Search / Fetch 的基址。对话走第三方时,官方搜索/抓取仍可单独使用(末尾的 `/v1` 会被自动剥掉) |
 | `DEEPSEEK_TOOLS_API_KEY` | 空 | 官方 Search / Fetch 用的 key。对话改用第三方网关、`DEEPSEEK_API_KEY` 也换成那家的 key 时,填这个官方 key;留空则沿用 `DEEPSEEK_API_KEY` |
@@ -288,8 +292,10 @@ token 预算做确定性收缩(摘掉旧工具输出、截断超长消息,不调
 | `BROWSER_HEADLESS` | `0` | `browser` 是否无头运行。默认有头可见:用户能接手登录/扫码/验证码 |
 | `BROWSER_CHANNEL` / `BROWSER_EXECUTABLE` | `chrome` / 空 | 用系统哪个浏览器:优先 `chrome`,找不到自动试 `msedge`;也可直接指定 exe。**不下载 Chromium 内核** |
 | `BROWSER_TIMEOUT` | `15` | 浏览器导航/动作超时(秒) |
+| `BROWSER_WINDOW_SIZE` | `1280,800` | 可见窗口初始大小(宽,高);页面视口跟随真实窗口缩放(不套固定模拟视口) |
 | `BROWSER_ALLOW_PRIVATE` | `0` | 是否默认允许 localhost/内网地址;也可在单次 `open` 里传 `allow_private=true` |
 | `BROWSER_READ_MAX_CHARS` / `BROWSER_SNAPSHOT_MAX_CHARS` | `40000` / `8000` | `read` 正文上限 / `snapshot` 文本上限 |
+| `BROWSER_EVAL_MAX_CHARS` | `8000` | `eval` 返回 JSON 结果的字符上限 |
 | `BROWSER_SNAPSHOT_MAX_REFS` | `200` | `snapshot` 最多列出的可交互元素数 |
 | `BROWSER_DOWNLOAD_MAX_BYTES` / `BROWSER_DOWNLOAD_TIMEOUT` | `104857600` / `300` | 单次下载字节上限(默认 100MB)/ 下载动作等待上限(秒) |
 | `BROWSER_PICK_TIMEOUT` | `120` | `pick` 等用户在浏览器里点选元素的时长(秒),Esc/Ctrl+C 可提前取消 |
@@ -305,6 +311,7 @@ token 预算做确定性收缩(摘掉旧工具输出、截断超长消息,不调
 | `SUBAGENT_MAX_CONCURRENT` | `10` | 同时在跑的子 agent 上限 |
 | `SUBAGENT_MAX_STEPS` | `60` | 子 agent 单轮步数上限 |
 | `SUBAGENT_WAIT_MAX` | `1800` | 主 agent `wait=true` 最多等多久(秒) |
+| `SUBAGENT_MODELS` / `SUBAGENT_EFFORTS` | 空 / `low,medium,high` | 子 agent 可用模型白名单 / 思考强度档位;派活时传 `model`/`effort`,不传继承父 agent |
 | `GIT_TIMEOUT` | `120` | 单条 git 命令的硬超时(秒) |
 | `FETCH_TIMEOUT` | `10.0` | 单次网页请求超时(秒) |
 | `MAX_WRITE_BYTES` | `3145728` | 单次写入护栏(3MB) |
@@ -363,10 +370,12 @@ rebase 到 `alpine-vmserver-legacy.qcow2`。
 `.agent-state/<工作区>/browser/<会话>/profile`,是**独立 profile** —— 不继承用户自己 Chrome 的
 cookie、书签、密码、扩展,但**本身等价于这一场会话的登录凭据**:别同步/备份它,也不进 `/snap`。
 导航只放行 http/https(`file://`、`chrome://`、`javascript:` 等直接拒绝),主框架默认只允许公网
-地址(localhost/内网要显式 `allow_private=true`),跳转后的最终 URL 也会复核。**诚实边界**:
-页面里的 JS/子资源仍可能去访问内网地址,主框架检查挡不住这个,要彻底隔离得上过滤代理或 VM。
-网页标题/正文/快照都按不可信外部资料套边界;点击/填写/按键/上传/下载要 `confirm=true`(先问用户),
-上传只允许工作区里非敏感文件(`.env`、`.git/`、`.agent/`、`.trash/`、`.tmp/` 拒绝)。
+地址(localhost/内网要显式 `allow_private=true`),跳转后的最终 URL 也会复核。请求层还会拦截页面
+发起的 HTTP(S) 请求(含 `fetch` 和子资源)到非公网地址;显式 `allow_private=true` 打开的页面放行。
+**诚实边界**:WebSocket 等不经过该路由的通道、以及浏览器本身的漏洞不在这层保护内;要彻底隔离
+仍得上过滤代理或 VM。网页标题/正文/快照以及 `eval` 返回值都按不可信外部资料套边界;
+点击/填写/按键/上传/下载/eval 要 `confirm=true`(先问用户),`eval` 脚本内容不进审计日志
+(只记长度)。上传只允许工作区里非敏感文件(`.env`、`.git/`、`.agent/`、`.trash/`、`.tmp/` 拒绝)。
 下载默认进会话临时区 `.tmp/<会话>/main/browser-downloads/`(不进 `/snap`),显式 `dest` 才写工作区并
 纳入快照;下载的文件不可信,不要直接执行。启动时会清理命令行带本项目 profile 路径的孤儿浏览器进程。
 浏览器动作单独记在 `sessions/<会话>/browser.jsonl`(`fill` 不记输入内容),`/ops` 会附带显示。

@@ -18,6 +18,46 @@ load_dotenv()
 
 # 模型名称
 MODEL = os.environ.get("MODEL", "deepseek-flash")
+# 思考强度(OpenAI 兼容的 reasoning_effort:low/medium/high 等)。留空 = 不发送该字段。
+REASONING_EFFORT = os.environ.get("REASONING_EFFORT", "").strip().lower()
+
+
+def _env_list(name: str, default: str = "") -> tuple[str, ...]:
+    raw = os.environ.get(name, default)
+    return tuple(x.strip() for x in raw.replace(";", ",").split(",") if x.strip())
+
+
+# 子 agent 可选的模型白名单(当前主模型 MODEL 始终允许)。留空 = 只能继承主模型。
+SUBAGENT_MODELS = _env_list("SUBAGENT_MODELS")
+# 子 agent 可选的思考强度挡位(显式传 effort 时校验;不传则继承父 agent/全局默认)。
+SUBAGENT_EFFORTS = _env_list("SUBAGENT_EFFORTS", "low,medium,high")
+
+
+def _parse_model_limits(raw: str) -> dict[str, int]:
+    """解析 `模型=窗口token,模型2=窗口token`;坏项忽略,不阻塞启动。"""
+    out: dict[str, int] = {}
+    for part in raw.replace(";", ",").split(","):
+        if "=" not in part:
+            continue
+        name, _, value = part.partition("=")
+        name = name.strip()
+        try:
+            limit = int(value.strip())
+        except ValueError:
+            continue
+        if name and limit > 0:
+            out[name] = limit
+    return out
+
+
+# 不同模型的上下文窗口:如 `MODEL_CONTEXT_TOKENS=deepseek-flash=1000000,deepseek-reasoner=64000`
+MODEL_CONTEXT_LIMITS = _parse_model_limits(
+    os.environ.get("MODEL_CONTEXT_TOKENS", ""))
+
+
+def model_context_limit(model: str) -> int:
+    """该模型的上下文窗口上限;没单独配就返回 0(用 MAX_CONTEXT_TOKENS)。"""
+    return MODEL_CONTEXT_LIMITS.get((model or "").strip(), 0)
 # 模型服务地址(OpenAI 兼容接口)。**只填到 /v1 为止**,SDK 会自己拼 /chat/completions;
 # 填成 .../v1/responses 之类的完整端点会拼出一条不存在的路径(实测 404)。
 # 默认 DeepSeek 官方。第三方兼容网关是**配置出来的**,不是代码里写死的:

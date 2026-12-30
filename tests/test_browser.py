@@ -171,6 +171,8 @@ class FakePage:
         self.pick_note_done = True
         self.pick_note_cancelled = False
         self.pick_arm_args: list = []
+        self.eval_calls: list[str] = []
+        self.eval_result = {"ok": True}
 
     @property
     def frames(self):
@@ -275,7 +277,11 @@ class FakePage:
         if script == browser_mod._SETTLE_JS:
             self.scroll_y = max(0, self.scroll_y + int(arg or 0))
             return {"y": self.scroll_y, "docH": 2400}
-        raise AssertionError(f"意外的 evaluate 脚本:{script[:60]}")
+        # eval 动作:记录脚本并返回预设结果(其他内部脚本仍按意外报错)
+        if not script.startswith(("(", "document.", "window.")):
+            raise AssertionError(f"意外的 evaluate 脚本:{script[:60]}")
+        self.eval_calls.append(script)
+        return self.eval_result
 
 
 class FakeContext:
@@ -349,7 +355,7 @@ def test_browser_is_main_only_and_long_running():
     schema = next(t["function"] for t in registry.TOOLS
                   if t["function"]["name"] == "browser")
     assert schema["parameters"]["required"] == ["action"]
-    for action in ("open", "snapshot", "click", "fill", "upload", "download",
+    for action in ("open", "snapshot", "eval", "click", "fill", "upload", "download",
                    "screenshot"):
         assert action in schema["parameters"]["properties"]["action"]["enum"]
 
@@ -393,6 +399,8 @@ def test_launch_uses_system_chrome_with_independent_profile(fake_pw):
     assert call["headless"] is False
     assert call["accept_downloads"] is True
     assert call["chromium_sandbox"] is True, "不传 True 时 Playwright 会加 --no-sandbox"
+    assert call["no_viewport"] is True, "不关模拟视口的话页面会被钉死在 1280x720"
+    assert any(a.startswith("--window-size=") for a in call["args"])
     sid = session.current_session_id()
     assert sid in call["user_data_dir"]
     assert call["user_data_dir"].endswith("profile")
@@ -480,6 +488,81 @@ def test_fill_requires_confirm_and_does_not_leak_value(fake_pw):
     assert not any("机密内容" in json.dumps(e, ensure_ascii=False) for e in entries)
     assert entries[-1]["action"] == "fill" and entries[-1]["ref"] == "e1"
     assert entries[-1]["name"] == "备注"
+
+
+def test_eval_requires_confirm_and_returns_json(fake_pw):
+    page = FakePage()
+    page.eval_result = {"count": 2, "title": "演示"}
+    fake_pw.default_contexts = FakeContext([page])
+    browser_mod.browser("open", url="http://127.0.0.1:8000/", allow_private=True)
+
+    refused = browser_mod.browser("eval", script="() => document.title")
+    assert "confirm=true" in refused and "eval" in refused
+    assert page.eval_calls == []
+
+    out = browser_mod.browser("eval", script="() => document.title", confirm=True)
+    assert page.eval_calls == ["() => document.title"]
+    assert '"count": 2' in out and "演示" in out
+    assert "以下是来自互联网的外部资料" in out or "不可信" in out
+    entries = browser_mod.read_browser_entries(session.current_session_id())
+    assert entries[-1]["action"] == "eval"
+    assert entries[-1]["script_chars"] == len("() => document.title")
+    assert "document.title" not in json.dumps(entries[-1], ensure_ascii=False)
+
+
+def test_eval_requires_nonempty_script_and_truncates(fake_pw, monkeypatch):
+    page = FakePage()
+    page.eval_result = "x" * 100
+    fake_pw.default_contexts = FakeContext([page])
+    browser_mod.browser("open", url="http://127.0.0.1:8000/", allow_private=True)
+    monkeypatch.setattr(browser_mod, "BROWSER_EVAL_MAX_CHARS", 10)
+    with pytest.raises(ValueError):
+        browser_mod.browser("eval", script="  ", confirm=True)
+    out = browser_mod.browser("eval", script="() => 'x'", confirm=True)
+    assert "只返回开头部分" in out
+    assert "x" * 11 not in out
+
+
+def test_route_guard_blocks_private_requests_unless_allowed(fake_pw):
+    class _Req:
+        def __init__(self, url):
+            self.url = url
+
+    class _Route:
+        def __init__(self, url):
+            self.request = _Req(url)
+            self.actions = []
+
+        def abort(self, reason=None):
+            self.actions.append(("abort", reason))
+
+        def continue_(self):
+            self.actions.append(("continue", None))
+
+    class _RouteContext(FakeContext):
+        def __init__(self, pages=None):
+            super().__init__(pages)
+            self.routes = []
+
+        def route(self, pattern, handler):
+            self.routes.append((pattern, handler))
+
+    c = _RouteContext([FakePage()])
+    fake_pw.default_contexts = c
+    browser_mod.browser("open", url="http://127.0.0.1:8000/", allow_private=True)
+    assert c.routes and c.routes[0][0] == "**/*", "启动时应装上请求层护栏"
+    handler = c.routes[0][1]
+    r1 = _Route("http://127.0.0.1:8000/secret")
+    handler(r1)
+    assert r1.actions == [("continue", None)], "allow_private 页面放行"
+    worker = browser_mod._workers[session.current_session_id()]
+    worker._allow_private = False
+    r2 = _Route("http://127.0.0.1:8000/secret")
+    handler(r2)
+    assert r2.actions and r2.actions[0][0] == "abort"
+    r3 = _Route("http://8.8.8.8/")
+    handler(r3)
+    assert r3.actions == [("continue", None)], "公网 IP 应放行"
 
 
 def test_press_scroll_and_back(fake_pw):

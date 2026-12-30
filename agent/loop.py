@@ -5,19 +5,24 @@ from .core import (
     AUTO_COMPACT_RATIO,
     MAX_CONTEXT_TOKENS,
     MAX_STEPS,
-    MODEL,
     PRETHINK,
     PRETHINK_VERBOSE,
     cap_tool_result,
     client,
 )
 from .llm import (_record_usage, stream_model, context_ratio, begin_turn,
-                  session_headers, prethink)
+                  session_headers, prethink, active_model, active_effort)
 from .tools.media import inject_pending_images
 from .tools.net import reset_turn_searches
 from .tools.registry import TOOLS, dispatch, dispatch_interruptibly, is_long_running
 
 _TOOLS_TOKENS: int | None = None
+
+
+def _context_limit() -> int:
+    """当前 agent 的上下文窗口上限;子 agent 按模型可单独覆盖。"""
+    override = getattr(ctx.current(), "context_limit", 0)
+    return override if override else MAX_CONTEXT_TOKENS
 
 
 def _tool_schema_tokens() -> int:
@@ -63,10 +68,11 @@ def compact(messages: list[dict], keep_recent: int = 0) -> str:
         [{"role": "user", "content": instruction}])
     # 预算 = 窗口 - 预留 - 指令。**先算预算再决定喂多少**,顺序反了的话压缩请求自己
     # 就可能超限。工具 schema 不在这里扣,它只在真的带 tools 时由下面单独检查。
-    if MAX_CONTEXT_TOKENS <= 0:
+    limit = _context_limit()
+    if limit <= 0:
         budget = 10 ** 9                     # 没配上限 = 不收缩
     else:
-        budget = max(2000, MAX_CONTEXT_TOKENS
+        budget = max(2000, limit
                      - compaction.COMPACT_RESERVE_TOKENS - instruction_tokens)
     bounded, shrunk = compaction.shrink(
         head, budget, keep_recent=max(compaction.KEEP_RECENT, keep_recent))
@@ -74,9 +80,9 @@ def compact(messages: list[dict], keep_recent: int = 0) -> str:
 
     # 带 tools 的条件:历史本来就得下(没收缩),并且加上 schema 仍留有余量。
     # 收缩过 = 已经到窗口边缘:不带 tools,既省 schema 也避免它跑去调工具。
-    room = (MAX_CONTEXT_TOKENS <= 0
+    room = (limit <= 0
             or compaction.estimate_messages(req) + _tool_schema_tokens()
-            <= MAX_CONTEXT_TOKENS * 0.95)
+            <= limit * 0.95)
     use_tools = (not shrunk) and room
 
     def ask(with_tools: bool) -> str:
@@ -84,12 +90,13 @@ def compact(messages: list[dict], keep_recent: int = 0) -> str:
         # 没收到数据算断」,在这里会变成整次请求的硬上限 —— 大上下文压缩很容易被
         # 120 秒切断。留给 SDK 默认(600 秒)。
         kwargs = {"tools": TOOLS} if with_tools else {}
-        resp = client.chat.completions.create(
-            model=MODEL, messages=req,
-            max_tokens=compaction.COMPACT_MAX_TOKENS,
-            extra_headers=session_headers(),     # 压缩也是同一段会话里的请求
-            **kwargs,
-        )
+        req_extra = {"model": active_model(), "messages": req,
+                     "max_tokens": compaction.COMPACT_MAX_TOKENS,
+                     "extra_headers": session_headers()}
+        effort = active_effort()
+        if effort:
+            req_extra["reasoning_effort"] = effort
+        resp = client.chat.completions.create(**req_extra, **kwargs)
         # 压缩也要花钱 —— 不记账的话「本会话花了多少」永远少这一块。
         _record_usage(getattr(resp, "usage", None))
         return (resp.choices[0].message.content or "").strip()
@@ -466,10 +473,11 @@ def _run_turn(user_input: str | None, messages: list[dict], max_steps: int | Non
         # 上下文快满了就先压缩(工具调用过程中也照做),免得下一次请求超限;每轮最多压一次。
         # **两个判据都要**:usage 是上一次请求的真实值,但它看不到「上一次请求之后又塞进来
         # 的几条大工具结果」;本地估算正好补上这个空档(宁可多压一次,也别让请求 400)。
+        _limit = _context_limit()
         if not auto_compressed and (
                 context_ratio() >= AUTO_COMPACT_RATIO
-                or (MAX_CONTEXT_TOKENS > 0
-                    and compaction.estimate_messages(messages) >= MAX_CONTEXT_TOKENS * 0.95)):
+                or (_limit > 0
+                    and compaction.estimate_messages(messages) >= _limit * 0.95)):
             auto_compressed = True
             note = compact(messages, keep_recent=2)
             _persist_rewrite(messages)      # 历史被换掉了,只能整体重写

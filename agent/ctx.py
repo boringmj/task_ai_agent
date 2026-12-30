@@ -194,6 +194,14 @@ class AgentCtx:
     # 盘上的累计账**暂时读不了**时置位:这一轮先不落盘,别用内存里的零把旧账覆盖掉。
     usage_unreadable: bool = False
 
+    # ---- 模型配置(跟着 agent 走,不跟着进程走)----
+    # 空串 = 使用全局默认(core.MODEL / core.REASONING_EFFORT)。
+    # 子 agent 在派活时固定一份 profile,整个任务生命周期(含压缩/恢复)都用它。
+    model: str = ""
+    reasoning_effort: str = ""
+    # 该模型专用的上下文窗口上限;0 = 使用全局 MAX_CONTEXT_TOKENS。
+    context_limit: int = 0
+
     # 输出出口(rich Console)。None = 用真正那个终端。
     # 子 agent 的默认值是一块**自己的缓冲区**(见 tasks.py)—— 它说的话不该打到主终端:
     # 主终端是用户跟**主 agent** 对话的地方,子 agent 往那儿刷几百行,用户就看不见

@@ -8,6 +8,7 @@ from .core import (
     CONVERSATION_TITLE,
     MODEL,
     MAX_CONTEXT_TOKENS,
+    REASONING_EFFORT,
     REASONING_VERBOSE,
     REQUEST_TIMEOUT,
     SESSION_HEADER,
@@ -64,14 +65,31 @@ def _record_usage(usage) -> None:
             pass
 
 
+def active_model() -> str:
+    """当前 agent 实际使用的模型:子 agent 派活时固定的,没设就用全局默认。"""
+    return getattr(ctx.current(), "model", "") or MODEL
+
+
+def active_effort() -> str:
+    """当前 agent 实际使用的思考强度;空串 = 请求里不发送 reasoning_effort。"""
+    return getattr(ctx.current(), "reasoning_effort", "") or REASONING_EFFORT
+
+
+def context_limit() -> int:
+    """当前 agent 的上下文窗口上限;子 agent 可按模型单独配置。"""
+    override = getattr(ctx.current(), "context_limit", 0)
+    return override if override else MAX_CONTEXT_TOKENS
+
+
 def context_ratio() -> float:
     """**当前 agent** 最近一次请求的上下文占用比例(0~1),用于判断要不要自动压缩。
 
     每个 agent 要压的是自己的上下文,所以这个值必须跟着上下文走,不能是全局的一份。
     """
-    if MAX_CONTEXT_TOKENS <= 0:
+    limit = context_limit()
+    if limit <= 0:
         return 0.0
-    return ctx.current().last_usage.get("prompt", 0) / MAX_CONTEXT_TOKENS
+    return ctx.current().last_usage.get("prompt", 0) / limit
 
 
 def _cache_rate(prompt: int, hit: int) -> float:
@@ -120,8 +138,9 @@ def usage_line() -> str:
     if not used:
         return ""
     t = _turn_usage()
-    pct = (used / MAX_CONTEXT_TOKENS * 100) if MAX_CONTEXT_TOKENS else 0.0
-    return (f"上下文 {used:,}/{MAX_CONTEXT_TOKENS:,}({pct:.1f}%)"
+    limit = context_limit()
+    pct = (used / limit * 100) if limit else 0.0
+    return (f"上下文 {used:,}/{limit:,}({pct:.1f}%)"
             f" · 本轮 {t['requests']} 次请求"
             f" · {_in_out(t)}"
             f" · 输出 {t['completion']:,} tokens")
@@ -140,8 +159,9 @@ def usage_detail() -> str:
     lines = []
     if c.last_usage.get("prompt"):
         used = c.last_usage["prompt"]
-        pct = (used / MAX_CONTEXT_TOKENS * 100) if MAX_CONTEXT_TOKENS else 0.0
-        lines.append(f"上下文 {used:,}/{MAX_CONTEXT_TOKENS:,} tokens({pct:.1f}%)")
+        limit = context_limit()
+        pct = (used / limit * 100) if limit else 0.0
+        lines.append(f"上下文 {used:,}/{limit:,} tokens({pct:.1f}%)")
     else:
         # 重启后还没发过请求:累计账在盘上,但"现在上下文多大"确实不知道。
         lines.append("上下文:(重启后还没有新请求)")
@@ -295,17 +315,21 @@ def prethink(user_input: str, messages: list[dict]) -> str:
     if len(raw) > PRETHINK_INPUT_CHARS:
         raw = raw[:PRETHINK_INPUT_CHARS] + "\n\n(输入过长,以上是截断后的部分)"
     try:
-        resp = client.chat.completions.create(
-            model=MODEL,
-            messages=[
+        prethink_req = {
+            "model": active_model(),
+            "messages": [
                 {"role": "system", "content": prompts.load("prethink_instruction")},
                 {"role": "user", "content": prompts.load(
                     "prethink_input", transcript=transcript, user_input=raw)},
             ],
-            max_tokens=PRETHINK_MAX_TOKENS,
-            timeout=PRETHINK_TIMEOUT,
-            extra_headers=session_headers(),
-        )
+            "max_tokens": PRETHINK_MAX_TOKENS,
+            "timeout": PRETHINK_TIMEOUT,
+            "extra_headers": session_headers(),
+        }
+        effort = active_effort()
+        if effort:
+            prethink_req["reasoning_effort"] = effort
+        resp = client.chat.completions.create(**prethink_req)
         _record_usage(getattr(resp, "usage", None))
         text = (resp.choices[0].message.content or "").strip()
     except Exception:  # noqa: BLE001 - 前置思考失败不能挡住主会话
@@ -340,11 +364,14 @@ def stream_model(messages: list[dict]) -> tuple[str, list[dict], str]:
 
     want_title, title_sid = _title_request()
     request = {
-        "model": MODEL, "messages": messages, "tools": TOOLS, "stream": True,
+        "model": active_model(), "messages": messages, "tools": TOOLS, "stream": True,
         "stream_options": {"include_usage": True},  # 让末尾那一帧带上 token 用量
         "extra_headers": session_headers(),         # 配了才带,默认空
         **TIMEOUT_KW,
     }
+    effort = active_effort()
+    if effort:
+        request["reasoning_effort"] = effort
     if want_title:
         # 官方在**首轮回答时顺带生成**标题,不额外计费,也不用多一次请求。
         # 第三方网关未必认这个字段,所以默认只在官方基址上开(auto)。

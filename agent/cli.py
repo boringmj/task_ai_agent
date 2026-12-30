@@ -12,6 +12,7 @@ from datetime import datetime
 from . import prompts
 from .core import (
     AUTO_COMPACT_RATIO,
+    MODEL,
     PRETHINK_VERBOSE,
     REASONING_VERBOSE,
     ROOT,
@@ -21,6 +22,7 @@ from .core import (
     TITLE_FALLBACK,
     TRASH_MAX_AGE_DAYS,
     console,
+    model_context_limit,
     purge_scratch,
     scratch_scope,
 )
@@ -594,7 +596,10 @@ def main() -> None:
     其余情况(管道/重定向/没装库/AGENT_TUI=0)→ 老的逐行 REPL。两条路共用启动、
     指令处理和一流的执行,只有输入/Ctrl+C 不同。
     """
-    with ctx.use(ctx.AgentCtx(role="main", fs=_main_grant())):
+    with ctx.use(ctx.AgentCtx(
+            role="main", fs=_main_grant(),
+            model=MODEL, reasoning_effort="",
+            context_limit=model_context_limit(MODEL))):
         from . import tui
         if tui.available():
             try:

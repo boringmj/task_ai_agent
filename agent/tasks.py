@@ -29,7 +29,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 
-from . import ctx, prompts
+from . import ctx, core, prompts
 from .ctx import FS_ANY, FsGrant
 from .core import CONTAINER_WORKSPACE, scratch_scope
 from . import session as _session
@@ -214,6 +214,9 @@ class Task:
     status: str = "queued"
     vm: bool = False             # 主 agent 有没有把 VM 开给它
     fs: FsGrant = field(default_factory=FsGrant)   # 它能读写哪儿
+    # 派活时固定下来的模型/思考强度(空 = 用全局默认)。中途不换,恢复也用这一份。
+    model: str = ""
+    reasoning_effort: str = ""
     created: str = field(default_factory=_now)
     updated: str = field(default_factory=_now)
     result: str = ""             # 最终报告(交回主 agent 的那段)
@@ -250,6 +253,7 @@ class Task:
                 # "派活那一刻"成立;多会话共用工作区时,重启后就可能指到别的会话去。
                 "session": self.session,
                 "vm": self.vm, "created": self.created, "updated": self.updated,
+                "model": self.model, "reasoning_effort": self.reasoning_effort,
                 "fs": {"read": list(self.fs.read), "write": list(self.fs.write),
                        "delete": self.fs.delete, "scratch": list(self.fs.scratch)},
                 "result": self.result, "error": self.error, "ask": self.ask,
@@ -510,12 +514,54 @@ def _prepare_messages(t: Task) -> None:
         t.messages.append({"role": "user", "content": t.prompt})
 
 
+def _resolve_profile(model: str = "", effort: str = "") -> tuple[str, str, str]:
+    """决定子 agent 的模型/思考强度,返回 (model, effort, 错误信息)。
+
+    不传就继承当前(父)agent 的有效配置;显式传则必须落在配置白名单里。
+    只认配置里的模型名,不让 AI 随手编一个导致请求 404。
+    """
+    parent = ctx.current()
+    parent_model = getattr(parent, "model", "") or core.MODEL
+    parent_effort = (getattr(parent, "reasoning_effort", "")
+                     or core.REASONING_EFFORT)
+    req_model = str(model or "").strip()
+    req_effort = str(effort or "").strip().lower()
+
+    if req_model:
+        allowed_models = {core.MODEL, parent_model, *core.SUBAGENT_MODELS}
+        if req_model not in allowed_models:
+            names = "、".join(sorted(m for m in allowed_models if m))
+            return "", "", (
+                f"模型 {req_model!r} 不在允许列表里(可用:{names})。"
+                "需要别的模型请在 .env 的 SUBAGENT_MODELS 里配置;"
+                "不传 model 则继承主 agent 的模型。")
+        chosen_model = req_model
+    else:
+        chosen_model = parent_model
+
+    if req_effort:
+        allowed_efforts = {x.lower() for x in core.SUBAGENT_EFFORTS}
+        if req_effort not in allowed_efforts:
+            names = "、".join(core.SUBAGENT_EFFORTS) or "(空)"
+            return "", "", (
+                f"思考强度 {req_effort!r} 不在允许列表里(可用:{names})。"
+                "可用 SUBAGENT_EFFORTS 配置;不传 effort 则继承父 agent/全局设置。")
+        chosen_effort = req_effort
+    else:
+        chosen_effort = parent_effort
+    return chosen_model, chosen_effort, ""
+
+
 def dispatch(prompt: str, vm: bool = False, wait: bool = True,
-             timeout: float | None = None, fs: FsGrant | None = None) -> dict:
+             timeout: float | None = None, fs: FsGrant | None = None,
+             model: str = "", effort: str = "") -> dict:
     """派一件活给子 agent。返回一个结果字典(不是字符串 —— 调用方要按状态分支)。"""
     prompt = (prompt or "").strip()
     if not prompt:
         return {"status": "error", "message": "任务描述是空的 —— 子 agent 不知道要干什么。"}
+    chosen_model, chosen_effort, profile_err = _resolve_profile(model, effort)
+    if profile_err:
+        return {"status": "error", "message": profile_err}
     with _LOCK:
         if _running_count() >= MAX_CONCURRENT:
             busy = "、".join(t.id for t in _TASKS.values() if t.status == "running")
@@ -540,7 +586,7 @@ def dispatch(prompt: str, vm: bool = False, wait: bool = True,
     # 容器里仅有的可写口子)。用 replace 而不是直接改 fs:调用方传进来的那份可能是共用的,
     # 不能顺手给它加上一块草稿纸。
     t = Task(id=_new_id(), prompt=prompt, vm=bool(vm), awaited=bool(wait), fs=fs,
-             session=_sid())
+             session=_sid(), model=chosen_model, reasoning_effort=chosen_effort)
     t.fs = replace(t.fs, scratch=(scratch_scope(t.session, t.id),))
     t.notifier = threading.Event()
     with _LOCK:
@@ -690,7 +736,11 @@ def _run(t: Task) -> None:
         # 死掉的活,连「它失败了」都收不到。宁可记成 failed,至少主 agent 知道该重派。
         c = ctx.AgentCtx(role="sub", task_id=t.id, label=t.id, vm_grant=t.vm,
                          fs=t.fs, console=_buffer_console(t.id),
-                         session=t.session or _sid())
+                         session=t.session or _sid(),
+                         model=t.model or core.MODEL,
+                         reasoning_effort=t.reasoning_effort or core.REASONING_EFFORT,
+                         context_limit=core.model_context_limit(
+                             t.model or core.MODEL))
         t.ctx = c                                 # 保留引用,供 /subtasks 查状态
         with ctx.use(c):
             t.result = loop_run(t, c)
