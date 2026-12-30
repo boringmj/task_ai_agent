@@ -27,9 +27,13 @@ class _Recorder:
 
 def _configure(monkeypatch, **kw):
     monkeypatch.setattr(core, "SUBAGENT_MODELS", kw.get("models", ()))
-    monkeypatch.setattr(core, "SUBAGENT_EFFORTS", kw.get("efforts", ("low", "medium", "high")))
+    monkeypatch.setattr(core, "SUBAGENT_EFFORTS", kw.get("efforts", core.DEEPSEEK_REASONING_EFFORTS))
     monkeypatch.setattr(core, "MODEL_CONTEXT_LIMITS", kw.get("limits", {}))
     monkeypatch.setattr(core, "REASONING_EFFORT", kw.get("effort", ""))
+
+
+def test_default_efforts_are_the_official_deepseek_levels():
+    assert core.DEEPSEEK_REASONING_EFFORTS == ("none", "low", "high", "max")
 
 
 def test_stream_model_uses_the_agents_model_and_effort(monkeypatch):

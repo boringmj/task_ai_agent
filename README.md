@@ -260,9 +260,9 @@ token 预算做确定性收缩(摘掉旧工具输出、截断超长消息,不调
 | --- | --- | --- |
 | `DEEPSEEK_API_KEY` | 必填 | API key |
 | `MODEL` | `deepseek-flash` | 模型名 |
-| `REASONING_EFFORT` | 空 | 主 agent 默认思考强度(OpenAI 兼容 `reasoning_effort`:如 `low`/`medium`/`high`;留空 = 不发送该字段) |
+| `REASONING_EFFORT` | 空 | 主 agent 默认思考强度(DeepSeek 官方 `reasoning_effort` 取值:`none`/`low`/`high`/`max`,默认 `high`;留空 = 不发送该字段) |
 | `SUBAGENT_MODELS` | 空 | 子 agent 可选模型白名单(逗号分隔);主模型始终允许,留空 = 只能继承主模型 |
-| `SUBAGENT_EFFORTS` | `low,medium,high` | 子 agent 可选思考强度档位;不传 `effort` 时继承父 agent/全局设置 |
+| `SUBAGENT_EFFORTS` | `none,low,high,max` | 子 agent 可选思考强度档位(DeepSeek 官方取值);不传 `effort` 时继承父 agent/全局设置 |
 | `MODEL_CONTEXT_TOKENS` | 空 | 按模型配置上下文窗口,如 `deepseek-flash=1000000,deepseek-reasoner=64000`;没配的仍用 `MAX_CONTEXT_TOKENS` |
 | `DEEPSEEK_BASE_URL` | `https://api.deepseek.com` | 对话基址。默认官方;第三方 OpenAI 兼容网关改这里,key 也跟着换 |
 | `DEEPSEEK_TOOLS_BASE_URL` | `https://api.deepseek.com` | 官方 Search / Fetch 的基址。对话走第三方时,官方搜索/抓取仍可单独使用(末尾的 `/v1` 会被自动剥掉) |
@@ -311,7 +311,7 @@ token 预算做确定性收缩(摘掉旧工具输出、截断超长消息,不调
 | `SUBAGENT_MAX_CONCURRENT` | `10` | 同时在跑的子 agent 上限 |
 | `SUBAGENT_MAX_STEPS` | `60` | 子 agent 单轮步数上限 |
 | `SUBAGENT_WAIT_MAX` | `1800` | 主 agent `wait=true` 最多等多久(秒) |
-| `SUBAGENT_MODELS` / `SUBAGENT_EFFORTS` | 空 / `low,medium,high` | 子 agent 可用模型白名单 / 思考强度档位;派活时传 `model`/`effort`,不传继承父 agent |
+| `SUBAGENT_MODELS` / `SUBAGENT_EFFORTS` | 空 / `none,low,high,max` | 子 agent 可用模型白名单 / 思考强度档位;派活时传 `model`/`effort`,不传继承父 agent |
 | `GIT_TIMEOUT` | `120` | 单条 git 命令的硬超时(秒) |
 | `FETCH_TIMEOUT` | `10.0` | 单次网页请求超时(秒) |
 | `MAX_WRITE_BYTES` | `3145728` | 单次写入护栏(3MB) |

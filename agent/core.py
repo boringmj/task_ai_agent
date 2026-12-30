@@ -18,8 +18,11 @@ load_dotenv()
 
 # 模型名称
 MODEL = os.environ.get("MODEL", "deepseek-flash")
-# 思考强度(OpenAI 兼容的 reasoning_effort:low/medium/high 等)。留空 = 不发送该字段。
+# 思考强度(DeepSeek 官方 reasoning_effort 取值:none/low/high/max)。留空 = 不发送该字段。
 REASONING_EFFORT = os.environ.get("REASONING_EFFORT", "").strip().lower()
+# DeepSeek 官方文档 create-chat-completion 明确列出的 canonical 取值:
+# none(关闭思考)、low、high、max(默认 high)。
+DEEPSEEK_REASONING_EFFORTS = ("none", "low", "high", "max")
 
 
 def _env_list(name: str, default: str = "") -> tuple[str, ...]:
@@ -30,7 +33,8 @@ def _env_list(name: str, default: str = "") -> tuple[str, ...]:
 # 子 agent 可选的模型白名单(当前主模型 MODEL 始终允许)。留空 = 只能继承主模型。
 SUBAGENT_MODELS = _env_list("SUBAGENT_MODELS")
 # 子 agent 可选的思考强度挡位(显式传 effort 时校验;不传则继承父 agent/全局默认)。
-SUBAGENT_EFFORTS = _env_list("SUBAGENT_EFFORTS", "low,medium,high")
+SUBAGENT_EFFORTS = _env_list("SUBAGENT_EFFORTS",
+                             ",".join(DEEPSEEK_REASONING_EFFORTS))
 
 
 def _parse_model_limits(raw: str) -> dict[str, int]:
