@@ -217,6 +217,9 @@ class Task:
     # 派活时固定下来的模型/思考强度(空 = 用全局默认)。中途不换,恢复也用这一份。
     model: str = ""
     reasoning_effort: str = ""
+    # 程序为文件级写范围预建的 0 字节占位文件(工作区相对路径)。
+    # write_file 遇到这些空占位时按新建处理,不视为覆盖已有数据。
+    placeholders: list = field(default_factory=list)
     created: str = field(default_factory=_now)
     updated: str = field(default_factory=_now)
     result: str = ""             # 最终报告(交回主 agent 的那段)
@@ -256,6 +259,7 @@ class Task:
                 "session": self.session,
                 "vm": self.vm, "created": self.created, "updated": self.updated,
                 "model": self.model, "reasoning_effort": self.reasoning_effort,
+                "placeholders": list(self.placeholders or ()),
                 "fs": {"read": list(self.fs.read), "write": list(self.fs.write),
                        "delete": self.fs.delete, "scratch": list(self.fs.scratch)},
                 "result": self.result, "error": self.error, "ask": self.ask,
@@ -557,7 +561,8 @@ def _resolve_profile(model: str = "", effort: str = "") -> tuple[str, str, str]:
 
 def dispatch(prompt: str, vm: bool = False, wait: bool = True,
              timeout: float | None = None, fs: FsGrant | None = None,
-             model: str = "", effort: str = "") -> dict:
+             model: str = "", effort: str = "",
+             placeholders: list | None = None) -> dict:
     """派一件活给子 agent。返回一个结果字典(不是字符串 —— 调用方要按状态分支)。"""
     prompt = (prompt or "").strip()
     if not prompt:
@@ -589,7 +594,8 @@ def dispatch(prompt: str, vm: bool = False, wait: bool = True,
     # 容器里仅有的可写口子)。用 replace 而不是直接改 fs:调用方传进来的那份可能是共用的,
     # 不能顺手给它加上一块草稿纸。
     t = Task(id=_new_id(), prompt=prompt, vm=bool(vm), awaited=bool(wait), fs=fs,
-             session=_sid(), model=chosen_model, reasoning_effort=chosen_effort)
+             session=_sid(), model=chosen_model, reasoning_effort=chosen_effort,
+             placeholders=sorted(set(placeholders or ())))
     t.fs = replace(t.fs, scratch=(scratch_scope(t.session, t.id),))
     t.notifier = threading.Event()
     with _LOCK:
@@ -598,7 +604,8 @@ def dispatch(prompt: str, vm: bool = False, wait: bool = True,
     _save(t)
     # 全新任务重拍基线;恢复/续跑保留旧基线(见 artifacts.ensure_baseline)。
     try:
-        artifacts.reset_baseline(_dir(t), t.fs)
+        artifacts.reset_baseline(_dir(t), t.fs,
+                                 placeholders=set(t.placeholders or ()))
     except Exception:  # noqa: BLE001 - _run 里还会再试并如实报核对失败
         pass
     _start(t)
@@ -740,7 +747,8 @@ def _run(t: Task) -> None:
     t.result = ""
     artifact_err = ""
     try:
-        artifacts.ensure_baseline(_dir(t), t.fs)
+        artifacts.ensure_baseline(_dir(t), t.fs,
+                                  placeholders=set(t.placeholders or ()))
     except Exception as exc:  # noqa: BLE001 - 核对失败不能带倒任务本身
         artifact_err = f"拍基线失败:{type(exc).__name__}: {exc}"
     try:
@@ -753,7 +761,8 @@ def _run(t: Task) -> None:
                          model=t.model or core.MODEL,
                          reasoning_effort=t.reasoning_effort or core.REASONING_EFFORT,
                          context_limit=core.model_context_limit(
-                             t.model or core.MODEL))
+                             t.model or core.MODEL),
+                         placeholders=set(t.placeholders or ()))
         t.ctx = c                                 # 保留引用,供 /subtasks 查状态
         with ctx.use(c):
             t.result = loop_run(t, c)
@@ -797,7 +806,12 @@ def _run(t: Task) -> None:
             # 若清单还没算完,报告里就会少掉核对段。
             if not artifact_err:
                 try:
-                    t.artifacts = artifacts.refresh(_dir(t), t.fs)
+                    if c is not None:
+                        remaining = set(getattr(c, "placeholders", ()) or ())
+                        if remaining != set(t.placeholders or ()):
+                            t.placeholders = sorted(remaining)
+                    t.artifacts = artifacts.refresh(
+                        _dir(t), t.fs, placeholders=set(t.placeholders or ()))
                 except Exception as exc:  # noqa: BLE001
                     t.artifacts = {"error": f"{type(exc).__name__}: {exc}"}
             else:

@@ -185,6 +185,9 @@ class AgentCtx:
     # 本轮是否已经拍过轮前基线(见 snapshot.pre_turn):一轮只拍一次,第一笔写之前。
     # 和 file_ops_this_turn 一样按轮重置。
     snapshot_before_taken: bool = False
+    # 程序为文件级写范围/容器挂载预建的 0 字节占位文件(工作区相对路径)。
+    # write_file 遇到这些空占位时按「新建」处理,不当作覆盖已有文件要求用户确认。
+    placeholders: set = field(default_factory=set)
     # 最近一次请求的用量:prompt_tokens 就是"这个 agent 现在的上下文有多大"
     last_usage: dict = field(default_factory=dict)
     # 本轮起点快照(见 llm.begin_turn)

@@ -146,12 +146,16 @@ def _scope_kind(rel: str) -> str:
     return "dir" if rel.endswith("/") else "file"
 
 
-def prepare_scopes(write: tuple) -> list[str]:
+def prepare_scopes(write: tuple, created: list[str] | None = None) -> list[str]:
     """把写范围准备好(不存在就按 _scope_kind 建),返回**给人看的说明**。
 
     在派活时调一次。返回的那几句话**只打到终端,不进主 agent 的上下文** ——
     每向主 agent 说一句话,都要把它整段上下文重发一遍模型,这种边角信息不值得那个价。
     该看的是人,人看一眼就够了。
+
+    `created` 非 None 时,把因文件范围预建的 0 字节占位文件路径追加进去(工作区相对
+    POSIX 路径),供子 agent 的 write_file 识别为「程序占位、写入算新建」,也供文件
+    变动核对把占位排除在基线外。
     """
     notes: list[str] = []
     for rel in write:
@@ -167,8 +171,10 @@ def prepare_scopes(write: tuple) -> list[str]:
             if _scope_kind(rel) == "file":
                 p.parent.mkdir(parents=True, exist_ok=True)
                 p.touch()
-                notes.append(f"范围 {rel} 原来不存在,按文件建了个空的"
-                             f"(本意是目录的话,末尾加 /)")
+                if created is not None:
+                    created.append(p.relative_to(ROOT).as_posix())
+                notes.append(f"范围 {rel} 原来不存在,按文件建了个空占位"
+                             f"(供写入/容器挂载,不算已有数据;本意是目录的话,末尾加 /)")
             else:
                 p.mkdir(parents=True, exist_ok=True)
                 notes.append(f"范围 {rel} 原来不存在,按目录建了")
@@ -203,7 +209,13 @@ def _workspace_mounts() -> list[str]:
     else:
         out = ["-v", f"{ROOT}:/workspace:ro"]
         writable = list(fs.write) + [s for s in fs.scratch if s not in fs.write]
-        prepare_scopes(tuple(writable))   # 不该由挂载来"顺手建",但漏了也得兜住
+        created: list[str] = []
+        prepare_scopes(tuple(writable), created=created)   # 不该由挂载来"顺手建",但漏了也得兜住
+        if created:
+            try:
+                ctx.current().placeholders.update(created)
+            except Exception:  # noqa: BLE001 - 登记失败不该挡住容器
+                pass
         for rel in writable:
             p = (ROOT / rel).resolve()
             if not p.is_relative_to(ROOT) or not p.exists():

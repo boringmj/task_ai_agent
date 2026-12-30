@@ -83,10 +83,11 @@ def _ancestor_dirs(path: Path) -> list[Path]:
     return out
 
 
-def _capture(fs: FsGrant) -> dict:
+def _capture(fs: FsGrant, placeholders=()) -> dict:
     """拍下当前授权写范围内的文件与目录信息。"""
     files: dict[str, list] = {}
     dirs: set[str] = set()
+    placeholder_set = set(placeholders or ())
     truncated = False
     hash_skipped = 0
     hash_used = 0
@@ -115,6 +116,9 @@ def _capture(fs: FsGrant) -> dict:
         try:
             rel = path.relative_to(ROOT).as_posix()
         except ValueError:
+            return True
+        if rel in placeholder_set and int(st.st_size) == 0:
+            # 程序预建的空占位不算任务产出,也不算基线里的已有文件。
             return True
         size = int(st.st_size)
         mtime_ns = int(st.st_mtime_ns)
@@ -185,26 +189,26 @@ def _baseline_path(task_dir: Path) -> Path:
     return Path(task_dir) / BASELINE_FILE
 
 
-def ensure_baseline(task_dir: Path, fs: FsGrant) -> None:
+def ensure_baseline(task_dir: Path, fs: FsGrant, placeholders=()) -> None:
     """任务第一次开始前拍基线;已有基线(续跑/恢复)就保留,不覆盖。"""
     path = _baseline_path(task_dir)
     if path.is_file():
         return
-    data = _capture(fs)
+    data = _capture(fs, placeholders)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".tmp")
     tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
     os.replace(tmp, path)
 
 
-def reset_baseline(task_dir: Path, fs: FsGrant) -> None:
+def reset_baseline(task_dir: Path, fs: FsGrant, placeholders=()) -> None:
     """给一个全新任务重拍基线(覆盖同目录里可能残留的旧基线)。"""
     path = _baseline_path(task_dir)
     try:
         path.unlink()
     except OSError:
         pass
-    ensure_baseline(task_dir, fs)
+    ensure_baseline(task_dir, fs, placeholders)
 
 
 def _load_baseline(task_dir: Path) -> dict | None:
@@ -292,12 +296,12 @@ def _diff(base: dict, current: dict) -> dict:
     }
 
 
-def refresh(task_dir: Path, fs: FsGrant) -> dict:
+def refresh(task_dir: Path, fs: FsGrant, placeholders=()) -> dict:
     """按基线算当前累计变动,返回可落盘、可进报告的结构。"""
     base = _load_baseline(task_dir)
     if base is None:
         return {"error": "找不到任务基线,没能核对文件变动"}
-    current = _capture(fs)
+    current = _capture(fs, placeholders)
     data = _diff(base, current)
     data["scopes"] = list(fs.write)
     return data

@@ -113,14 +113,18 @@ def dispatch_task(task: str = "", vm: bool = False, wait: bool = False,
         return FsGrant(read=tuple(r) if r else (FS_ANY,),
                        write=tuple(w or ()), delete=bool(dele))
 
-    def _prep(grant: FsGrant) -> None:
+    def _prep(grant: FsGrant) -> list[str]:
         # 范围不存在就先建出来(建早了才早发现)。但那些说明**只打到终端**:
         # 每向主 agent 说一句话,它整段上下文就要重发一遍模型 —— 边角信息不值得那个价。
-        for note in prepare_scopes(grant.write) if grant.write else []:
+        # 返回预建的文件占位路径,传给子 agent 以便 write_file 不把它们当已有文件。
+        created: list[str] = []
+        for note in (prepare_scopes(grant.write, created=created)
+                     if grant.write else []):
             try:
                 ctx.out().print(f"! {note}", style="dim", markup=False)
             except Exception:      # noqa: BLE001 - 提示打不出来不该拦住派活
                 pass
+        return created
 
     if batch:
         if task.strip():
@@ -130,11 +134,12 @@ def dispatch_task(task: str = "", vm: bool = False, wait: bool = False,
             if not isinstance(one, dict) or not str(one.get("task") or "").strip():
                 return f"错误:batch 里第 {i} 项没有 task(每项都要写清要它做什么)。"
             grant = _fs(one.get("write"), one.get("read"), one.get("allow_delete"))
-            _prep(grant)
+            placeholders = _prep(grant)
             items.append({"prompt": str(one["task"]).strip(),
                           "vm": bool(one.get("vm")),
                           "model": str(one.get("model") or ""),
                           "effort": str(one.get("effort") or ""),
+                          "placeholders": placeholders,
                           "fs": grant, "wait": False})
         results, note = tasks.dispatch_batch(items)
         ok = [r["task_id"] for r in results if r.get("task_id")]
@@ -149,9 +154,9 @@ def dispatch_task(task: str = "", vm: bool = False, wait: bool = False,
     if not (task or "").strip():
         return "错误:任务描述是空的 —— 子 agent 不知道要干什么。"
     fs = _fs(write, read, allow_delete)
-    _prep(fs)
+    placeholders = _prep(fs)
     r = tasks.dispatch(task, vm=vm, wait=wait, fs=fs,
-                       model=model, effort=effort)
+                       model=model, effort=effort, placeholders=placeholders)
     return r.get("message") or (f"已派给 {r['task_id']},它在后台跑。"
                                 f"用 task_status 看进展;干完我会告诉你。")
 

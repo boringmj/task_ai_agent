@@ -8,6 +8,7 @@ from datetime import datetime
 from pathlib import Path
 
 from .. import markdown as md
+from .. import ctx
 from ..core import (
     MAX_WRITE_BYTES,
     ROOT,
@@ -580,8 +581,18 @@ def write_file(path: str, content: str, overwrite: bool = False) -> str:
     target = safe_path(path, "write")
     size = _check_writable(target, content)
 
-    # 覆盖是不可逆的,必须由模型显式声明意图,不能靠默认行为悄悄发生
-    existed = target.is_file()
+    # 覆盖是不可逆的,必须由模型显式声明意图,不能靠默认行为悄悄发生。
+    # 例外:程序为文件级写范围/容器挂载预建的 0 字节占位文件不算已有数据,
+    # 写入它按「新建」处理,不要求用户确认(见 tools/container.prepare_scopes)。
+    target_exists = target.is_file()
+    was_placeholder = False
+    if target_exists and target.stat().st_size == 0:
+        try:
+            rel = target.relative_to(ROOT).as_posix()
+            was_placeholder = rel in getattr(ctx.current(), "placeholders", set())
+        except ValueError:
+            was_placeholder = False
+    existed = target_exists and not was_placeholder
     if existed and not overwrite:
         return (
             f"错误:{target.name} 已存在({target.stat().st_size} 字节)。"
@@ -594,6 +605,12 @@ def write_file(path: str, content: str, overwrite: bool = False) -> str:
     # 误以为是 vm_push 转换的,其实 vm_push 走 read_bytes+base64,字节透明)。
     # 三个写入点(这里、append_file、_save_lines)必须保持一致。
     target.write_text(content, encoding="utf-8", newline="\n")
+    if was_placeholder:
+        try:
+            rel = target.relative_to(ROOT).as_posix()
+            getattr(ctx.current(), "placeholders", set()).discard(rel)
+        except Exception:  # noqa: BLE001 - 清理占位标记失败不影响写入结果
+            pass
     return f"已{'覆盖' if existed else '创建'} {target}({size} 字节)" + _markdown_note(target)
 
 
