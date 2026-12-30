@@ -1,6 +1,8 @@
 """子 agent 交接时的文件变动核对:授权写范围内的新增/修改/删除直接附在报告里。"""
 from __future__ import annotations
 
+import hashlib
+
 import helpers
 from agent import core, tasks
 
@@ -99,6 +101,93 @@ def test_baseline_is_kept_across_resume_and_diff_is_cumulative(model):
     msg = tasks.report(t)["message"]
     assert "+ reports/a.md" in msg and "+ reports/b.md" in msg, \
         "续跑沿用同一基线,交接看到的是本任务累计改动"
+
+
+def test_file_scope_reports_placeholder_baseline_sha256_and_lines(model):
+    _touch("reports/subagent-test.md", "")       # 授权时预建的空占位
+    content = "第一行\n第二行\n"
+    model.set(
+        ("写内容。", [model.call(
+            "write_file", path="reports/subagent-test.md", content=content,
+            overwrite=True)], ""),
+        ("完。", [], ""),
+    )
+    tid = tasks.dispatch(
+        "写单文件", fs=helpers.grant(write=["reports/subagent-test.md"]),
+        wait=False)["task_id"]
+    t = helpers.wait_status(tid, ("done", "failed"))
+    assert t.status == "done"
+
+    arts = t.artifacts
+    assert arts["modified"] == 1
+    item = arts["items"][0]
+    assert item["baseline_size"] == 0
+    assert item["lines"] == 2
+    assert item["sha256"] == hashlib.sha256(content.encode("utf-8")).hexdigest()
+
+    msg = tasks.report(t)["message"]
+    assert "修改文件" in msg
+    assert "基线:" in msg
+    assert "原为空占位" in msg
+    assert "2 行" in msg
+    assert hashlib.sha256(content.encode("utf-8")).hexdigest() in msg
+
+
+def test_same_size_content_change_is_detected_by_sha256(model):
+    _touch("reports/same.md", "AAAA")
+    model.set(
+        ("改内容。", [model.call(
+            "write_file", path="reports/same.md", content="BBBB",
+            overwrite=True)], ""),
+        ("完。", [], ""),
+    )
+    tid = tasks.dispatch("改", fs=helpers.grant(write=["reports/same.md"]),
+                         wait=False)["task_id"]
+    t = helpers.wait_status(tid, ("done", "failed"))
+    assert t.status == "done"
+    assert t.artifacts["modified"] == 1
+    assert "BBBB" not in tasks.report(t)["message"]
+    assert "sha256:" in tasks.report(t)["message"]
+
+
+def test_new_directories_are_reported(model):
+    _touch("reports/keep.md", "x")
+    model.set(
+        ("建子目录。", [model.call(
+            "write_file", path="reports/sub/a.md", content="a")], ""),
+        ("完。", [], ""),
+    )
+    tid = tasks.dispatch("写", fs=helpers.grant(write=["reports/"]),
+                         wait=False)["task_id"]
+    t = helpers.wait_status(tid, ("done", "failed"))
+    assert t.status == "done"
+    msg = tasks.report(t)["message"]
+    assert "新增目录" in msg
+    assert "+ reports/sub/ (目录)" in msg
+
+
+def test_file_scope_reports_newly_created_parent_dirs(model):
+    model.set(
+        ("写嵌套文件。", [model.call(
+            "write_file", path="notes/deep/plan.md", content="p")], ""),
+        ("完。", [], ""),
+    )
+    tid = tasks.dispatch(
+        "写", fs=helpers.grant(write=["notes/deep/plan.md"]),
+        wait=False)["task_id"]
+    t = helpers.wait_status(tid, ("done", "failed"))
+    assert t.status == "done"
+    msg = tasks.report(t)["message"]
+    assert "notes/deep/ (目录)" in msg
+
+
+def test_old_baseline_without_dirs_does_not_fake_directory_changes(tmp_path):
+    from agent import artifacts
+    base = {"files": {"reports/a.md": [1, 1]}}
+    cur = {"files": {"reports/a.md": [1, 1, None, None]},
+           "dirs": ["reports", "reports/sub"], "truncated": False}
+    d = artifacts._diff(base, cur)
+    assert d["dirs_added"] == 0 and d["dirs_deleted"] == 0
 
 
 def test_artifact_summary_survives_saving_and_loading(model):

@@ -793,8 +793,8 @@ def _run(t: Task) -> None:
         # 返回空)—— 结果就是"后台干完了但主 agent 永远收不到"。发通报放在设状态之后、
         # 唤醒等待者之前,这两个都发生在同一段不可被打断的收尾里。
         try:
-            t.status = outcome
-            # 交接前按基线刷新文件变动清单;失败也如实记进报告,不冒充"没改动"。
+            # **先算好文件变动再置状态**:别的线程一看到 status=done 就会来读 report,
+            # 若清单还没算完,报告里就会少掉核对段。
             if not artifact_err:
                 try:
                     t.artifacts = artifacts.refresh(_dir(t), t.fs)
@@ -802,6 +802,7 @@ def _run(t: Task) -> None:
                     t.artifacts = {"error": f"{type(exc).__name__}: {exc}"}
             else:
                 t.artifacts = {"error": artifact_err}
+            t.status = outcome
             # **累加,不是覆盖** —— 一个任务可能跑了好几轮(挂起→答复、中断→接着做、
             # 验收后又被叫起来),人要的是它**一共**花了多少(见 _add_usage)。
             # 上下文都没建起来时 c 是 None:这一轮的账是 0,但状态、落盘、通报一样要走完。
