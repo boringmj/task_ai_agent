@@ -309,7 +309,8 @@ def host_shell(command: str, purpose: str, cwd: str | None = None,
     if env.mode in ("auto", "trusted") and paths.outside_allowed(cwd_path, env.allow_dirs):
         return _deny("HS-PATH-001",
                      f"工作目录不在授权目录内:{cwd_path}",
-                     "让用户用 /hostshell dirs 加上目录,或把 cwd 换到授权目录里。", env=env)
+                     "让用户用 /hostshell dirs add <目录> 追加授权目录,或把 cwd 换到授权目录里。",
+                     env=env)
 
     spec = shells.detect()
     try:

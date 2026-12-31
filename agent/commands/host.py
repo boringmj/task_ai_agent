@@ -59,7 +59,8 @@ def _status(env: he.Envelope) -> str:
         "命令:",
         "  /hostshell manual|auto|trusted   切换模式",
         "  /hostshell off                   关闭(并停掉后台命令)",
-        "  /hostshell dirs <路径;[路径]>     设置可写目录",
+        "  /hostshell dirs <路径;[路径]>     设置可写目录(替换已有的)",
+        "  /hostshell dirs add <路径;[路径]> 追加可写目录(保留已有的)",
         "  /hostshell dirs reset            恢复为工作区",
         "  /hostshell network on|off        允许/禁止联网命令(进入 auto/trusted 时默认打开)",
         "  /hostshell review on|off         auto 模式下是否启用 AI 审查",
@@ -103,7 +104,8 @@ def _log(args: str) -> str:
     usage=(
         "/hostshell                       查看当前模式与授权范围\n"
         "/hostshell manual|auto|trusted   切换模式(off 关闭)\n"
-        "/hostshell dirs <路径;[路径]>     设置可写目录,多个用 ; 分隔\n"
+        "/hostshell dirs <路径;[路径]>     设置可写目录(替换已有的),多个用 ; 分隔\n"
+        "/hostshell dirs add <路径;[路径]> 追加可写目录(保留已有的),多个用 ; 分隔\n"
         "/hostshell dirs reset            恢复为工作区\n"
         "/hostshell network on|off        允许/禁止联网命令(进入 auto/trusted 时默认打开)\n"
         "/hostshell review on|off         auto 模式下是否启用 AI 审查\n"
@@ -119,7 +121,16 @@ def _log(args: str) -> str:
         "装包、构建这类「和你请求有关但这个环境做起来是什么后果」的判断交给 AI 审查器\n"
         "(auto 模式);静态规则只认写法上就危险的命令。"
     ),
-    hint="用户想让 agent 直接在这台机器上执行命令、或要调整宿主机授权范围时。",
+    hint=(
+        "用户想让你在这台机器(宿主机)上执行命令、或要调整宿主机授权范围时。"
+        "建议用户时写全子命令,不要自己发明写法:"
+        "`/hostshell manual|auto|trusted` 切模式;"
+        "`/hostshell dirs add <绝对路径>` 追加可写目录(多个用 ; 分隔,保留已有目录);"
+        "`/hostshell dirs <绝对路径>` 是替换已有目录(只保留工作区+本次路径);"
+        "`/hostshell dirs reset` 恢复为只允许工作区;"
+        "`/hostshell network on|off` 联网开关;`/hostshell review on|off` 审查开关;"
+        "`/hostshell jobs`、`/hostshell out <id>`、`/hostshell kill <id>` 管后台命令。"
+    ),
 )
 def cmd_hostshell(c: Context) -> str:
     env = he.current()
@@ -170,9 +181,20 @@ def cmd_hostshell(c: Context) -> str:
             new = he.set_envelope(replace(env, allow_dirs=(ROOT,)))
             _sync_info(c.messages)
             return f"可写目录已恢复为工作区:{ROOT}"
-        raw = [p.strip() for p in arg.replace("\n", ";").split(";") if p.strip()]
+        # `dirs add <路径>` 在已有目录上追加;不带 add 的 `dirs <路径>` 是替换。
+        parts = arg.strip().split(None, 1)
+        add = bool(parts) and parts[0].lower() == "add"
+        if add:
+            body = parts[1] if len(parts) > 1 else ""
+        else:
+            body = arg
+        body = body.replace("\n", ";")
+        raw = [p.strip() for p in body.split(";") if p.strip()]
         if not raw:
-            return "用法:/hostshell dirs <路径;[路径]>,或 /hostshell dirs reset"
+            if add:
+                return "用法:/hostshell dirs add <路径;[路径]>,多个用 ; 分隔"
+            return ("用法:/hostshell dirs <路径;[路径]>,或 /hostshell dirs add <路径>、"
+                    "/hostshell dirs reset")
         dirs = []
         bad = []
         for item in raw:
@@ -188,11 +210,20 @@ def cmd_hostshell(c: Context) -> str:
         if bad:
             return ("这些路径不存在或不是目录,一个都没改:"
                     + "、".join(str(x) for x in bad))
-        # 工作区永远保留 —— 用户加的是**追加目录**,不是把工作区换掉。
-        merged = [ROOT.resolve()] + [d for d in dirs if d != ROOT.resolve()]
+        # 工作区永远保留 —— 不管是替换还是追加,都不会把工作区换掉。
+        root = ROOT.resolve()
+        if add:
+            merged = [root] + [d for d in env.allow_dirs if d != root]
+            for d in dirs:
+                if d not in merged:
+                    merged.append(d)
+            verb = "追加"
+        else:
+            merged = [root] + [d for d in dirs if d != root]
+            verb = "设置"
         new = he.set_envelope(replace(env, allow_dirs=tuple(merged)))
         _sync_info(c.messages)
-        return f"可写目录已设置:{new.describe()}"
+        return f"可写目录已{verb}:{new.describe()}"
     if action == "network":
         if arg.lower() not in ("on", "off"):
             return "用法:/hostshell network on|off"

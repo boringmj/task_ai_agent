@@ -458,7 +458,8 @@ git -C workspace config --local --get-regexp \
   `trusted`(只保留硬拒和授权信封)。只能通过 `/hostshell` 改;工具参数改不了,长期记忆
   也改不了 —— 记忆是模型可写的,把授权放进去等于让它自己给自己扩权。
 - **授权信封**:可写目录、是否联网、是否允许读全盘。默认只给工作区;工作区永远
-  在可写目录里,用户加的目录是**追加**。**网络跟随模式**:进 `auto`/`trusted` 时自动打开
+  在可写目录里;`/hostshell dirs add <路径>` 在已有目录上追加,`/hostshell dirs <路径>`
+  则替换掉除工作区之外的旧目录,`/hostshell dirs reset` 恢复为只允许工作区。**网络跟随模式**:进 `auto`/`trusted` 时自动打开
   (干这些活大多要联网),`manual` 不代开;想收窄用 `/hostshell network off` 或
   `.env` 里 `HOST_SHELL_NETWORK=0`。`auto` / `trusted` 下越界写入直接 `deny`;
   `manual` 下会把它展示给你,由你决定 —— 那种模式的意义就是人来做最后一道判断。

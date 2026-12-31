@@ -463,7 +463,7 @@ def _check_paths(findings: list[Finding], targets: list[str], cwd: Path,
         if write and paths.outside_allowed(target, env.allow_dirs):
             _add(findings, "HS-PATH-001", DENY,
                  f"写入目标不在授权目录内:`{target}`",
-                 f"先让用户用 /hostshell dirs 加上目录,或改写到授权目录里。")
+                 f"先让用户用 /hostshell dirs add <目录> 追加授权目录,或改写到授权目录里。")
             continue
         if not write:
             protected, why = paths.protected_read(target)

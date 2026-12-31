@@ -80,6 +80,47 @@ def test_dirs_bad_path_changes_nothing():
     assert c.host_envelope.allow_dirs == (ROOT,)
 
 
+def test_dirs_add_appends_and_keeps_existing(tmp_path):
+    a = tmp_path / "a"
+    b = tmp_path / "b"
+    a.mkdir()
+    b.mkdir()
+    out, _, c = _run(f"/hostshell dirs {a}")
+    assert c.host_envelope.allow_dirs == (ROOT, a.resolve())
+    out, _, c = _run(f"/hostshell dirs add {b}", c=c)
+    assert "追加" in out
+    assert c.host_envelope.allow_dirs == (ROOT, a.resolve(), b.resolve())
+    # 重复 add 不会产生重复项,也不丢掉已有目录
+    out, _, c = _run(f"/hostshell dirs add {a};{b}", c=c)
+    assert c.host_envelope.allow_dirs == (ROOT, a.resolve(), b.resolve())
+
+
+def test_dirs_add_bad_path_changes_nothing(tmp_path):
+    a = tmp_path / "a"
+    a.mkdir()
+    _, _, c = _run(f"/hostshell dirs {a}")
+    out, _, c = _run("/hostshell dirs add C:/definitely-not-exists-xyz", c=c)
+    assert "不存在" in out
+    assert c.host_envelope.allow_dirs == (ROOT, a.resolve())
+
+
+def test_dirs_add_without_path_prints_usage():
+    out, _, c = _run("/hostshell dirs add")
+    assert "用法" in out
+    assert c.host_envelope.allow_dirs == (ROOT,)
+
+
+def test_model_visible_hint_names_the_dirs_add_subcommand():
+    """AI 只拿得到 description + hint(看不到 usage);子命令必须写在 hint 里。"""
+    entry = commands.lookup("/hostshell")
+    assert entry is not None
+    hint = entry[2]
+    assert "/hostshell dirs add" in hint
+    assert "/hostshell dirs reset" in hint
+    sys_msg = commands.system_message()
+    assert "/hostshell dirs add" in sys_msg
+
+
 def test_network_switch():
     out, _, c = _run("/hostshell network on")
     assert "开启" in out
